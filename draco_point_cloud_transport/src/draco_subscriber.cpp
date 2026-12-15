@@ -32,15 +32,18 @@
 
 #include <draco/point_cloud/point_cloud.h>
 #include <draco/compression/decode.h>
-#include <draco_point_cloud_transport/conversion_utilities.h>
 
-#include <format>
+#include <cstdint>
+#include <format>  // NOLINT(build/include_order)
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
+#include <draco_point_cloud_transport/cloud.hpp>  // NOLINT(build/include_order)
+#include <draco_point_cloud_transport/conversion_utilities.h>  // NOLINT(build/include_order)
 #include <point_cloud_interfaces/msg/compressed_point_cloud2.hpp>
 #include <rcpputils/tl_expected/expected.hpp>
 
@@ -89,6 +92,26 @@ void DracoSubscriber::declareParameters()
   setParamCallback(param_change_callback);
 }
 
+namespace
+{
+//! Size of the data that a field describes, in bytes.
+tl::expected<size_t, std::string> fieldWidth(const sensor_msgs::msg::PointField & field)
+{
+  size_t field_size {0u};
+  try {
+    field_size = cras::sizeOfPointField(field.datatype);
+  } catch (const std::runtime_error & e) {
+    return tl::make_unexpected(std::string(e.what()));
+  }
+
+  if (field.count > std::numeric_limits<size_t>::max() / field_size) {
+    return tl::make_unexpected("Field size overflows the addressable range.");
+  }
+
+  return field_size * static_cast<size_t>(field.count);
+}
+}  // namespace
+
 //! Method for converting into sensor_msgs::msg::PointCloud2
 tl::expected<bool, std::string> convertDracoToPC2(
   const draco::PointCloud & pc,
@@ -96,7 +119,11 @@ tl::expected<bool, std::string> convertDracoToPC2(
   sensor_msgs::msg::PointCloud2 & PC2)
 {
   // number of all attributes of point cloud
-  int32_t number_of_attributes = pc.num_attributes();
+  const int32_t number_of_attributes = pc.num_attributes();
+
+  if (number_of_attributes < 0) {
+    return tl::make_unexpected("Draco point cloud has an invalid number of attributes.");
+  }
 
   // The loop below indexes compressed_PC2.fields[att_id] for every attribute,
   // so the decoded cloud must not advertise more attributes than the message
@@ -106,10 +133,51 @@ tl::expected<bool, std::string> convertDracoToPC2(
       "Decoded Draco point cloud has more attributes than the message has fields.");
   }
 
-  // number of points in pointcloud
-  draco::PointIndex::ValueType number_of_points = pc.num_points();
+  // byte size of one point
+  const uint32_t point_step = compressed_PC2.point_step;
 
-  PC2.data.resize(number_of_points * compressed_PC2.point_step);
+  if (point_step == 0) {
+    return tl::make_unexpected("Point step cannot be zero.");
+  }
+
+  // All the fields are copied to the resulting message and their consumers locate the data
+  // by the offset and the point step, so every field has to fit into a single point, not
+  // only the ones that the decoded cloud has an attribute for.
+  std::vector<size_t> field_widths;
+  field_widths.reserve(compressed_PC2.fields.size());
+  for (const auto & field : compressed_PC2.fields) {
+    const auto width = fieldWidth(field);
+    if (!width) {
+      return tl::make_unexpected(width.error());
+    }
+    if (width.value() > point_step || field.offset > point_step - width.value()) {
+      return tl::make_unexpected("Field " + field.name + " does not fit into point step.");
+    }
+    field_widths.push_back(width.value());
+  }
+
+  // number of points in pointcloud
+  const draco::PointIndex::ValueType number_of_points = pc.num_points();
+
+  const uint64_t declared_points = static_cast<uint64_t>(compressed_PC2.width) *
+    static_cast<uint64_t>(compressed_PC2.height);
+
+  if (static_cast<uint64_t>(number_of_points) != declared_points) {
+    return tl::make_unexpected("Draco point cloud size does not match compressed message.");
+  }
+
+  const uint64_t row_step = static_cast<uint64_t>(compressed_PC2.width) * point_step;
+
+  if (row_step > std::numeric_limits<uint32_t>::max()) {
+    return tl::make_unexpected("Row step of the decoded point cloud does not fit into a message.");
+  }
+
+  if (declared_points > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / point_step)) {
+    return tl::make_unexpected(
+      "Decoded Draco point cloud does not fit inside the point cloud defined in message.");
+  }
+
+  PC2.data.resize(static_cast<size_t>(declared_points) * static_cast<size_t>(point_step));
 
   // for each attribute
   for (int32_t att_id = 0; att_id < number_of_attributes; att_id++) {
@@ -123,16 +191,34 @@ tl::expected<bool, std::string> convertDracoToPC2(
           "In point_cloud_transport::DracoToPC2, attribute of Draco pointcloud is not valid!"));
     }
 
+    const auto & field = compressed_PC2.fields[att_id];
+
     // get offset of attribute in data structure
-    uint32_t attribute_offset = compressed_PC2.fields[att_id].offset;
+    const uint32_t attribute_offset = field.offset;
+    const size_t field_width = field_widths[att_id];
+
+    if (attribute->byte_stride() > field_width) {
+      return tl::make_unexpected("Attribute does not fit into the field.");
+    }
+
+    // GetValue() copies a whole attribute value from the position of the passed value index
+    // and the loop below uses the point index as that index. The attribute must therefore
+    // hold a distinct value for every point, otherwise we would read outside of it.
+    if (!attribute->is_mapping_identity() ||
+      attribute->size() < static_cast<size_t>(number_of_points))
+    {
+      return tl::make_unexpected(
+        "Decoded Draco attribute does not contain a value for every point.");
+    }
 
     // for each point in point cloud
     for (draco::PointIndex::ValueType point_index = 0; point_index < number_of_points;
       point_index++)
     {
+      const auto data_offset = static_cast<size_t>(point_step) * point_index + attribute_offset;
+
       // get pointer to corresponding memory in PointCloud2 data
-      uint8_t * out_data =
-        &PC2.data[static_cast<int>(compressed_PC2.point_step * point_index + attribute_offset)];
+      uint8_t * out_data = &PC2.data[data_offset];
 
       // read value from Draco pointcloud to out_data
       attribute->GetValue(draco::AttributeValueIndex(point_index), out_data);
@@ -141,6 +227,9 @@ tl::expected<bool, std::string> convertDracoToPC2(
 
   // copy PointCloud2 description (header, width, ...)
   copyCloudMetadata(PC2, compressed_PC2);
+  // the copy above takes the row step from the message, but the decoded points are stored
+  // without any padding, so the declared value does not have to match the data
+  PC2.row_step = static_cast<uint32_t>(row_step);
 
   return true;
 }
