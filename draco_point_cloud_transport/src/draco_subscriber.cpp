@@ -37,6 +37,7 @@
 #include <format>  // NOLINT(build/include_order)
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -172,12 +173,19 @@ tl::expected<bool, std::string> convertDracoToPC2(
     return tl::make_unexpected("Row step of the decoded point cloud does not fit into a message.");
   }
 
-  if (declared_points > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / point_step)) {
+  const uint64_t data_size = static_cast<uint64_t>(compressed_PC2.height) * row_step;
+
+  if (data_size > std::numeric_limits<uint32_t>::max()) {
     return tl::make_unexpected(
-      "Decoded Draco point cloud does not fit inside the point cloud defined in message.");
+      "Decoded Draco point cloud does not fit into a single PointCloud2 message.");
   }
 
-  PC2.data.resize(static_cast<size_t>(declared_points) * static_cast<size_t>(point_step));
+  try {
+    PC2.data.resize(static_cast<size_t>(data_size));
+  } catch (const std::exception & e) {
+    return tl::make_unexpected(
+      std::string("Failed to allocate the point cloud data: ") + e.what());
+  }
 
   // for each attribute
   for (int32_t att_id = 0; att_id < number_of_attributes; att_id++) {

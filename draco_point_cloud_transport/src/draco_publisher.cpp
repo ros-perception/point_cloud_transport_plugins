@@ -552,9 +552,21 @@ DracoPublisher::TypedEncodeResult DracoPublisher::encodeTyped(
   // Remove invalid points if the cloud contains them - draco cannot cope with them
   sensor_msgs::msg::PointCloud2::SharedPtr rawCleaned;
   if (!raw.is_dense) {
-    if (!cras::hasField(raw, "x") || !cras::hasField(raw, "y") || !cras::hasField(raw, "z")) {
-      return tl::make_unexpected(
-        "Cannot remove invalid points from a point cloud without x, y, and z fields.");
+    for (const char * name : {"x", "y", "z"}) {
+      if (!cras::hasField(raw, name)) {
+        return tl::make_unexpected(
+          "Cannot remove invalid points from a point cloud without x, y, and z fields.");
+      }
+      const auto & field = cras::getField(raw, name);
+      // CREATE_FILTERED_CLOUD assumes x, y, z are FLOAT32 channels, so verify that.
+      if (field.datatype != sensor_msgs::msg::PointField::FLOAT32 ||
+        static_cast<uint64_t>(field.offset) + 4 > raw.point_step)
+      {
+        return tl::make_unexpected(
+          std::string("Field ") + name +
+          " is not a FLOAT32 field inside the point step. Cannot use it for invalid "
+          "points removal.");
+      }
     }
     rawCleaned = std::make_shared<sensor_msgs::msg::PointCloud2>();
     CREATE_FILTERED_CLOUD(

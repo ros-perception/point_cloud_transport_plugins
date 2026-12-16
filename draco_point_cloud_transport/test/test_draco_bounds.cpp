@@ -394,6 +394,22 @@ TEST(TestDracoDecode, SurvivesCorruptedStream) {
   }
 }
 
+// The decoder has to reject too "tall" point clouds that would not fit into a message
+TEST(TestDracoDecode, RejectsOversizedTotalBuffer) {
+  auto message = makeStreamMessage();
+  message.width = 1;
+  message.height = 1000000u;
+  message.point_step = 4000000000u;   // still fits into a uint32, but one row is ~4 GB
+  EXPECT_FALSE(decodeCloud(message).accepted);
+
+  // the same with a matching point count, so only the total size can reject the message
+  auto matching = makeStreamMessage(10);
+  matching.width = 1;
+  matching.height = 10;
+  matching.point_step = 4000000000u;
+  EXPECT_FALSE(decodeCloud(matching).accepted);
+}
+
 // The resulting message must be self-describing, no matter what the input declared.
 TEST(TestDracoDecode, ReturnsSelfDescribingMessage) {
   auto message = makeStreamMessage();
@@ -537,6 +553,26 @@ TEST_F(TestDracoEncode, RejectsNonDenseCloudWithoutXyz) {
   cloud.fields = {makeField("intensity", 0, PointField::FLOAT32)};
   const auto encoded = encodeCloud(cloud);
   EXPECT_FALSE(encoded.accepted);
+}
+
+// Non-dense variant of RejectsFieldOffsetOutsideOfPointStep: the invalid point filter reads
+// the coordinates before the generic field validation happens, so it needs its own guard.
+TEST_F(TestDracoEncode, RejectsNonDenseCloudWithXyzOffsetOutsideOfPointStep) {
+  auto cloud = makeRawCloud();
+  cloud.is_dense = false;
+  cloud.fields.at(0).offset = 0x40000000u;
+  EXPECT_FALSE(encodeCloud(cloud).accepted);
+}
+
+// Non-dense encoder input needs to reject clouds that do not have FLOAT_32 fields x, y, z.
+// It needs these fields to recognize invalid points to filter them out before passing the cloud
+// to draco.
+TEST_F(TestDracoEncode, RejectsNonDenseCloudWithNonFloatXyzAtPointEnd) {
+  auto cloud = makeRawCloud();
+  cloud.is_dense = false;
+  cloud.fields.at(0).datatype = PointField::UINT8;
+  cloud.fields.at(0).offset = cloud.point_step - 1;   // the last byte, read as a FLOAT_32
+  EXPECT_FALSE(encodeCloud(cloud).accepted);
 }
 
 // A cloud with invalid points is a normal input, the invalid points are just dropped.
