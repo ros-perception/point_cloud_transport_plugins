@@ -36,6 +36,8 @@
 #include <draco/point_cloud/point_cloud_builder.h>
 
 #include <format>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -343,8 +345,8 @@ tl::expected<std::unique_ptr<draco::PointCloud>, std::string> DracoPublisher::co
 {
   // object for conversion into Draco Point Cloud format
   draco::PointCloudBuilder builder;
-  // number of points in point cloud
-  uint64_t number_of_points = PC2.height * PC2.width;
+  // number of points in point cloud, computed in a wide enough type
+  const uint64_t number_of_points = static_cast<uint64_t>(PC2.height) * PC2.width;
   // initialize builder object, requires prior knowledge of point cloud size for buffer allocation
   builder.Start(static_cast<unsigned int>(number_of_points));
   // vector to hold IDs of attributes for builder object
@@ -435,6 +437,37 @@ tl::expected<std::unique_ptr<draco::PointCloud>, std::string> DracoPublisher::co
     }
     // attribute data type switch end
 
+    // number of components of the Draco attribute. Draco stores it in a signed 8-bit field,
+    // so a larger count would be silently truncated to a much smaller attribute.
+    const uint64_t num_components = rgba_tweak ? 4 * static_cast<uint64_t>(field.count) :
+      static_cast<uint64_t>(field.count);
+
+    if (num_components == 0 || num_components > 127) {
+      return tl::make_unexpected(
+        "Field " + field.name + " has an invalid number of components for a Draco attribute.");
+    }
+
+    // number of bytes the attribute occupies in a point, and also the number of bytes that
+    // SetAttributeValuesForAllPoints() reads from every point
+    const uint64_t attribute_size = rgba_tweak ?
+      num_components * static_cast<uint64_t>(rgba_tweak_64bit ? 2 : 1) :
+      num_components * static_cast<uint64_t>(cras::sizeOfPointField(field.datatype));
+
+    // An empty cloud carries no data, so the checks below are meaningless for it and the
+    // buffer may legitimately be shorter than a single point.
+    if (number_of_points > 0) {
+      const uint64_t point_step = PC2.point_step;
+      // the field has to be a part of every point, without overlapping the next one
+      if (attribute_size > point_step || field.offset > point_step - attribute_size) {
+        return tl::make_unexpected("Field " + field.name + " does not fit into the point step.");
+      }
+      // and the attribute of the last point has to be a part of the delivered buffer
+      if ((number_of_points - 1) * point_step + field.offset + attribute_size > PC2.data.size()) {
+        return tl::make_unexpected(
+          "Field " + field.name + " does not fit into the point cloud data.");
+      }
+    }
+
     // add attribute to point cloud builder
     if (rgba_tweak) {
       // attribute is rgb/rgba color
@@ -450,7 +483,10 @@ tl::expected<std::unique_ptr<draco::PointCloud>, std::string> DracoPublisher::co
       att_ids.push_back(builder.AddAttribute(attribute_type, field.count, attribute_data_type));
     }
     // Set attribute values for the last added attribute
-    if ((!att_ids.empty()) && (attribute_data_type != draco::DT_INVALID)) {
+    if (att_ids.empty() || att_ids.back() < 0 || attribute_data_type == draco::DT_INVALID) {
+      return tl::make_unexpected("Failed to add field " + field.name + " as a Draco attribute.");
+    }
+    if (number_of_points > 0) {
       builder.SetAttributeValuesForAllPoints(
         static_cast<int>(att_ids.back()), PC2.data.data() + field.offset, PC2.point_step);
     }
@@ -484,9 +520,54 @@ tl::expected<std::unique_ptr<draco::PointCloud>, std::string> DracoPublisher::co
 DracoPublisher::TypedEncodeResult DracoPublisher::encodeTyped(
   const sensor_msgs::msg::PointCloud2 & raw) const
 {
+  // Verify the advertised size matches the actual data. The product must not be computed
+  // in 32-bit arithmetic, otherwise a message can claim any buffer size.
+  if (static_cast<uint64_t>(raw.row_step) * raw.height != raw.data.size()) {
+    return tl::make_unexpected("Malformed raw pointcloud received.");
+  }
+
+  // At least 1 byte per point
+  if (raw.width > raw.row_step) {
+    return tl::make_unexpected("Malformed raw pointcloud received.");
+  }
+
+  // Verify one row's points fit into row step, again without overflowing
+  if (static_cast<uint64_t>(raw.width) * raw.point_step > raw.row_step) {
+    return tl::make_unexpected("Malformed raw pointcloud received.");
+  }
+
+  // Non-empty point clouds must have non-zero point_step
+  if (raw.width > 0 && raw.height > 0 && raw.point_step == 0) {
+    return tl::make_unexpected("Malformed raw pointcloud received.");
+  }
+
+  const auto draco_max_index = std::numeric_limits<draco::PointIndex::ValueType>::max();
+  static_assert(draco_max_index <= std::numeric_limits<uint64_t>::max());
+
+  // number of points must be representable by the Draco point cloud
+  if (static_cast<uint64_t>(raw.width) * raw.height > static_cast<uint64_t>(draco_max_index)) {
+    return tl::make_unexpected("Point cloud has too many points to be encoded by Draco.");
+  }
+
   // Remove invalid points if the cloud contains them - draco cannot cope with them
   sensor_msgs::msg::PointCloud2::SharedPtr rawCleaned;
   if (!raw.is_dense) {
+    for (const char * name : {"x", "y", "z"}) {
+      if (!cras::hasField(raw, name)) {
+        return tl::make_unexpected(
+          "Cannot remove invalid points from a point cloud without x, y, and z fields.");
+      }
+      const auto & field = cras::getField(raw, name);
+      // CREATE_FILTERED_CLOUD assumes x, y, z are FLOAT32 channels, so verify that.
+      if (field.datatype != sensor_msgs::msg::PointField::FLOAT32 ||
+        static_cast<uint64_t>(field.offset) + 4 > raw.point_step)
+      {
+        return tl::make_unexpected(
+          std::string("Field ") + name +
+          " is not a FLOAT32 field inside the point step. Cannot use it for invalid "
+          "points removal.");
+      }
+    }
     rawCleaned = std::make_shared<sensor_msgs::msg::PointCloud2>();
     CREATE_FILTERED_CLOUD(
       raw, *rawCleaned, false, std::isfinite(*x_it) && std::isfinite(
