@@ -31,6 +31,7 @@
 
 #include <zstd.h>
 
+#include <cstdint>
 #include <list>
 #include <memory>
 #include <string>
@@ -45,6 +46,11 @@ namespace zstd_point_cloud_transport
 ZstdSubscriber::ZstdSubscriber()
 {
   this->zstd_context_ = ZSTD_createDCtx();
+}
+
+ZstdSubscriber::~ZstdSubscriber()
+{
+  ZSTD_freeDCtx(this->zstd_context_);
 }
 
 void ZstdSubscriber::declareParameters()
@@ -64,19 +70,41 @@ std::string ZstdSubscriber::getDataType() const
 ZstdSubscriber::DecodeResult ZstdSubscriber::decodeTyped(
   const point_cloud_interfaces::msg::CompressedPointCloud2 & msg) const
 {
+  if (!this->zstd_context_) {
+    return tl::make_unexpected("Zstd decompression context is not initialized.");
+  }
+  if (msg.compressed_data.empty()) {
+    return tl::make_unexpected("Received compressed Zstd message with zero length.");
+  }
+
+  const uint64_t est_decomp_size = ZSTD_getFrameContentSize(
+    msg.compressed_data.data(), msg.compressed_data.size());
+
+  if (est_decomp_size == ZSTD_CONTENTSIZE_ERROR) {
+    return tl::make_unexpected("Zstd: input is not a valid compressed frame.");
+  }
+  if (est_decomp_size == ZSTD_CONTENTSIZE_UNKNOWN) {
+    return tl::make_unexpected(
+      "Zstd: decompressed size is unknown; streaming frames are not supported.");
+  }
+  if (est_decomp_size > sensor_msgs::msg::PointCloud2::_data_type().max_size()) {
+    return tl::make_unexpected("Zstd: decompressed size exceeds maximum buffer size.");
+  }
+
   auto result = std::make_shared<sensor_msgs::msg::PointCloud2>();
+  result->data.resize(static_cast<size_t>(est_decomp_size));
 
-  auto const est_decomp_size =
-    ZSTD_getFrameContentSize(&msg.compressed_data[0], msg.compressed_data.size());
-
-  result->data.resize(est_decomp_size);
-
-  size_t const decomp_size = ZSTD_decompressDCtx(
+  const size_t decomp_size = ZSTD_decompressDCtx(
     this->zstd_context_,
-    static_cast<void *>(&result->data[0]),
-    est_decomp_size,
-    &msg.compressed_data[0],
+    result->data.data(),
+    result->data.size(),
+    msg.compressed_data.data(),
     msg.compressed_data.size());
+
+  if (ZSTD_isError(decomp_size)) {
+    return tl::make_unexpected(
+      std::string("Zstd decompression failed: ") + ZSTD_getErrorName(decomp_size));
+  }
 
   result->data.resize(decomp_size);
 

@@ -50,6 +50,7 @@ class ZstdSubscriber
 {
 public:
   ZstdSubscriber();
+  ~ZstdSubscriber() override;
 
   std::string getTransportName() const override;
 
