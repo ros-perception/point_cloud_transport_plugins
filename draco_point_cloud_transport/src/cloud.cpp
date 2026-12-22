@@ -40,8 +40,8 @@
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #undef private
 
-
 #include <draco_point_cloud_transport/cloud.hpp>
+#include <point_cloud_interfaces/point_cloud2_layout.hpp>
 
 namespace cras
 {
@@ -80,27 +80,14 @@ size_t sizeOfPointField(const ::sensor_msgs::msg::PointField & field)
   return sizeOfPointField(field.datatype);
 }
 
-size_t sizeOfPointField(int datatype)
+size_t sizeOfPointField(const int datatype)
 {
-  if ((datatype == sensor_msgs::msg::PointField::INT8) ||
-    (datatype == sensor_msgs::msg::PointField::UINT8))
-  {
-    return 1u;
-  } else if ((datatype == sensor_msgs::msg::PointField::INT16) ||  // NOLINT
-    (datatype == sensor_msgs::msg::PointField::UINT16))
-  {
-    return 2u;
-  } else if ((datatype == sensor_msgs::msg::PointField::INT32) ||  // NOLINT
-    (datatype == sensor_msgs::msg::PointField::UINT32) ||
-    (datatype == sensor_msgs::msg::PointField::FLOAT32))
-  {
-    return 4u;
-  } else if (datatype == sensor_msgs::msg::PointField::FLOAT64) {
-    return 8u;
-  } else {
-    throw std::runtime_error(
-            std::format("PointField of type {} does not exist", datatype));
+  const auto maybe_size = point_cloud_interfaces::sizeOfPointFieldType(datatype);
+  if (!maybe_size) {
+    throw std::runtime_error(maybe_size.error());
   }
+
+  return *maybe_size;
 }
 
 void copyChannelData(const ::cras::Cloud & in, ::cras::Cloud & out, const std::string & fieldName)

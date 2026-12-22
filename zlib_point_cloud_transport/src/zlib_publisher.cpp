@@ -29,10 +29,13 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <point_cloud_interfaces/point_cloud2_layout.hpp>
 
 #include <zlib_point_cloud_transport/zlib_publisher.hpp>
 
@@ -82,6 +85,19 @@ void ZlibPublisher::declareParameters(const std::string & base_topic)
 ZlibPublisher::TypedEncodeResult ZlibPublisher::encodeTyped(
   const sensor_msgs::msg::PointCloud2 & raw) const
 {
+  const auto layout = point_cloud_interfaces::validatePointCloud2(raw);
+  if (!layout) {
+    return tl::make_unexpected(layout.error());
+  }
+
+  // Short-circuit for empty messages.
+  if (layout->declared_points == 0) {
+    point_cloud_interfaces::msg::CompressedPointCloud2 compressed;
+    point_cloud_interfaces::copyCloudMetadata(compressed, raw);
+    compressed.format = getTransportName();
+    return compressed;
+  }
+
   zlib::Comp comp(static_cast<zlib::Comp::Level>(this->encode_level_), true);
   if (!comp.IsSucc()) {
     return tl::make_unexpected("Zlib compressor failed to initialize.");
@@ -92,12 +108,24 @@ ZlibPublisher::TypedEncodeResult ZlibPublisher::encodeTyped(
 
   point_cloud_interfaces::msg::CompressedPointCloud2 compressed;
 
-  size_t total_size = 0;
+  uint64_t total_size = 0;
   for (const auto & data : g_compressed_data) {
     total_size += data->size;
   }
 
-  compressed.compressed_data.resize(total_size);
+  if (
+    total_size > point_cloud_interfaces::kDefaultMaxPointCloud2DataSize ||
+    total_size > std::numeric_limits<size_t>::max())
+  {
+    return tl::make_unexpected(
+      "Zlib: compressed size exceeds the maximum point cloud message size.");
+  }
+
+  try {
+    compressed.compressed_data.resize(total_size);
+  } catch (const std::exception & e) {
+    return tl::make_unexpected(std::string("Zlib: could not allocate message: ") + e.what());
+  }
 
   size_t index = 0;
   for (const auto & data : g_compressed_data) {
@@ -105,14 +133,7 @@ ZlibPublisher::TypedEncodeResult ZlibPublisher::encodeTyped(
     index += data->size;
   }
 
-  compressed.width = raw.width;
-  compressed.height = raw.height;
-  compressed.row_step = raw.row_step;
-  compressed.point_step = raw.point_step;
-  compressed.is_bigendian = raw.is_bigendian;
-  compressed.is_dense = raw.is_dense;
-  compressed.header = raw.header;
-  compressed.fields = raw.fields;
+  point_cloud_interfaces::copyCloudMetadata(compressed, raw);
   compressed.format = getTransportName();
 
   return compressed;

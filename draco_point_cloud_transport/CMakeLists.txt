@@ -90,6 +90,7 @@ if(BUILD_TESTING)
   target_include_directories(test_draco_bounds PRIVATE include ${DRACO_INCLUDE_DIR})
   target_link_libraries(test_draco_bounds
     ament_cmake_ros_core::ament_ros_cxx_standard
+    point_cloud_interfaces::point_cloud2_layout
     point_cloud_interfaces::point_cloud_interfaces
     point_cloud_transport::point_cloud_transport
     rclcpp::rclcpp

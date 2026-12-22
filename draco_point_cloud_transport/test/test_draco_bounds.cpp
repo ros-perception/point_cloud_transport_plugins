@@ -47,6 +47,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -56,6 +57,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/point_field.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
 
 #include <draco_point_cloud_transport/draco_publisher.hpp>
 #include <draco_point_cloud_transport/draco_subscriber.hpp>
@@ -172,6 +174,27 @@ PointCloud2 makeRawCloud(uint32_t num_points = kNumPoints)
   return cloud;
 }
 
+//! A cloud in the layout the sensor drivers use, with a packed 0xAARRGGBB color written
+//! into the rgb float of every point, varying with the point index.
+PointCloud2 makePackedColorCloud(const uint8_t alpha, const uint32_t num_points = kNumPoints)
+{
+  PointCloud2 cloud = makeRawCloud(num_points);
+  for (uint32_t point = 0; point < num_points; ++point) {
+    const uint32_t packed = (static_cast<uint32_t>(alpha) << 24) |
+      ((point % 256) << 16) | (((2 * point) % 256) << 8) | ((3 * point) % 256);
+    float value;
+    memcpy(&value, &packed, sizeof(value));
+    memcpy(cloud.data.data() + static_cast<size_t>(point) * 16 + 12, &value, sizeof(value));
+  }
+  return cloud;
+}
+
+//! The packed color of one point, as the uint32 stored in the rgb float field.
+uint32_t packedColorOf(const uint32_t point)
+{
+  return (point % 256 << 16) | ((2 * point) % 256 << 8) | ((3 * point) % 256);
+}
+
 struct Encoded
 {
   bool accepted{false};
@@ -189,9 +212,18 @@ Encoded encodeCloud(const PointCloud2 & cloud)
   return {true, "", result.value()};
 }
 
-float readFloat(const PointCloud2 & cloud, uint32_t point, uint32_t offset)
+float readFloat(const PointCloud2 & cloud, const uint32_t point, const uint32_t offset)
 {
   float value = 0.0f;
+  memcpy(&value, cloud.data.data() + static_cast<size_t>(point) * cloud.point_step + offset,
+    sizeof(value));
+  return value;
+}
+
+//! The packed color stored in the float field of one point, as a uint32.
+uint32_t readPackedColor(const PointCloud2 & cloud, const uint32_t point, const uint32_t offset)
+{
+  uint32_t value = 0;
   memcpy(&value, cloud.data.data() + static_cast<size_t>(point) * cloud.point_step + offset,
     sizeof(value));
   return value;
@@ -421,6 +453,149 @@ TEST(TestDracoDecode, ReturnsSelfDescribingMessage) {
     static_cast<size_t>(decoded.cloud->row_step) * decoded.cloud->height);
 }
 
+TEST(TestDracoDecode, NormalizesEmptyCloudMetadata) {
+  CompressedPointCloud2 message;
+  message.point_step = 16;
+  message.width = 0;
+  message.height = 2;
+  message.row_step = 16;
+
+  auto decoded = decodeCloud(message);
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+  EXPECT_TRUE((decoded.cloud->width == 0 && decoded.cloud->row_step == 0) ||
+    decoded.cloud->height == 0);
+  EXPECT_EQ(decoded.cloud->width, message.width);
+  EXPECT_EQ(decoded.cloud->height, message.height);
+  EXPECT_TRUE(decoded.cloud->data.empty());
+
+  message.width = 1;
+  message.height = 0;
+  decoded = decodeCloud(message);
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+  EXPECT_TRUE((decoded.cloud->width == 0 && decoded.cloud->row_step == 0) ||
+    decoded.cloud->height == 0);
+  EXPECT_EQ(decoded.cloud->width, message.width);
+  EXPECT_EQ(decoded.cloud->height, message.height);
+  EXPECT_TRUE(decoded.cloud->data.empty());
+}
+
+// The encoder rejects an empty cloud with a non-empty buffer, but the decoder tolerates
+// garbage in the buffer (which might be e.g. created by older implementations).
+TEST(TestDracoDecode, ToleratesGarbagePayloadForEmptyCloud) {
+  CompressedPointCloud2 message;
+  message.point_step = 16;
+  message.width = 0;
+  message.height = 2;
+  message.row_step = 16;
+  message.compressed_data = {0};
+  auto decoded = decodeCloud(message);
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+  EXPECT_TRUE(decoded.cloud->data.empty());
+
+  message.width = 1;
+  message.height = 0;
+  decoded = decodeCloud(message);
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+  EXPECT_TRUE(decoded.cloud->data.empty());
+
+  message.width = 1;
+  message.height = 1;
+  message.compressed_data.clear();
+  decoded = decodeCloud(message);
+  EXPECT_FALSE(decoded.accepted) << "decoder accepted non-empty cloud with empty buffer";
+}
+
+TEST(TestDracoDecode, Accepts64BitFields) {
+  draco::PointCloudBuilder builder;
+  builder.Start(kNumPoints);
+  const int x_attribute_id = builder.AddAttribute(
+    draco::GeometryAttribute::POSITION, 1, draco::DT_FLOAT32);
+  const int y_attribute_id = builder.AddAttribute(
+    draco::GeometryAttribute::POSITION, 1, draco::DT_FLOAT32);
+  const int z_attribute_id = builder.AddAttribute(
+    draco::GeometryAttribute::POSITION, 1, draco::DT_FLOAT32);
+  const int intensity_attribute_id = builder.AddAttribute(
+    draco::GeometryAttribute::GENERIC, 1, draco::DT_UINT32);
+  const int timestamp_attribute_id = builder.AddAttribute(
+    draco::GeometryAttribute::GENERIC, 1, draco::DT_UINT64);
+  std::vector<float> x(1);
+  std::vector<float> y(1);
+  std::vector<float> z(1);
+  std::vector<uint32_t> intensity(1);
+  std::vector<uint64_t> timestamp(1);
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    x[0] = static_cast<float>(point);
+    y[0] = static_cast<float>(point * 2);
+    z[0] = static_cast<float>(point * 3);
+    intensity[0] = point * 4;
+    timestamp[0] = point * 5;
+    builder.SetAttributeValueForPoint(x_attribute_id, draco::PointIndex(point), x.data());
+    builder.SetAttributeValueForPoint(y_attribute_id, draco::PointIndex(point), y.data());
+    builder.SetAttributeValueForPoint(z_attribute_id, draco::PointIndex(point), z.data());
+    builder.SetAttributeValueForPoint(
+      intensity_attribute_id, draco::PointIndex(point), intensity.data());
+    builder.SetAttributeValueForPoint(
+      timestamp_attribute_id, draco::PointIndex(point), timestamp.data());
+  }
+  std::unique_ptr<draco::PointCloud> pc = builder.Finalize(false);
+  ASSERT_TRUE(pc) << "Failed to build the test point cloud.";
+
+  draco::Encoder encoder;
+  encoder.SetSpeedOptions(10, 10);
+  draco::EncoderBuffer buffer;
+  const draco::Status status = encoder.EncodePointCloudToBuffer(*pc, &buffer);
+  ASSERT_TRUE(status.ok()) << "Failed to encode the test stream: " << status.error_msg();
+
+  CompressedPointCloud2 message;
+  message.compressed_data = std::vector<uint8_t>(buffer.data(), buffer.data() + buffer.size());
+  message.fields = {
+    makeField("x", 0, PointField::FLOAT32),
+    makeField("y", 4, PointField::FLOAT32),
+    makeField("z", 8, PointField::FLOAT32),
+    makeField("intensity", 12, PointField::UINT32),
+    makeField("timestamp", 16, PointField::UINT64),
+  };
+  message.point_step = 24;
+  message.width = kNumPoints;
+  message.height = 1;
+  message.row_step = 24 * kNumPoints;
+  message.is_bigendian = false;
+  message.is_dense = true;
+
+  const auto decoded = decodeCloud(message);
+  ASSERT_TRUE(decoded.accepted);
+  EXPECT_EQ(decoded.cloud->row_step, 240);
+  EXPECT_EQ(decoded.cloud->data.size(), 240);
+
+  sensor_msgs::PointCloud2ConstIterator<float> iter_x(*decoded.cloud, "x");
+  sensor_msgs::PointCloud2ConstIterator<float> iter_y(*decoded.cloud, "y");
+  sensor_msgs::PointCloud2ConstIterator<float> iter_z(*decoded.cloud, "z");
+  sensor_msgs::PointCloud2ConstIterator<uint32_t> iter_intensity(*decoded.cloud, "intensity");
+  sensor_msgs::PointCloud2ConstIterator<uint64_t> iter_timestamp(*decoded.cloud, "timestamp");
+
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    ASSERT_NE(iter_x, iter_x.end());
+    ASSERT_NE(iter_y, iter_y.end());
+    ASSERT_NE(iter_z, iter_z.end());
+    ASSERT_NE(iter_intensity, iter_intensity.end());
+    ASSERT_NE(iter_timestamp, iter_timestamp.end());
+    EXPECT_NEAR(*iter_x, static_cast<float>(point), 0.0001);
+    EXPECT_NEAR(*iter_y, static_cast<float>(point * 2), 0.0001);
+    EXPECT_NEAR(*iter_z, static_cast<float>(point * 3), 0.0001);
+    EXPECT_EQ(*iter_intensity, point * 4);
+    EXPECT_EQ(*iter_timestamp, point * 5);
+    ++iter_x;
+    ++iter_y;
+    ++iter_z;
+    ++iter_intensity;
+    ++iter_timestamp;
+  }
+}
+
 class TestDracoEncode : public ::testing::Test
 {
 protected:
@@ -448,6 +623,120 @@ TEST_F(TestDracoEncode, AcceptsWellFormedCloud) {
   EXPECT_FALSE(encoded.message->compressed_data.empty());
 }
 
+TEST_F(TestDracoEncode, EmptyCloudHasTransportFormat) {
+  const auto encoded = encodeCloud(makeRawCloud(0));
+  ASSERT_TRUE(encoded.accepted) << encoded.error;
+  ASSERT_TRUE(encoded.message.has_value());
+  EXPECT_EQ(encoded.message->format, "draco");
+
+  const auto decoded = decodeCloud(encoded.message.value());
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+  EXPECT_TRUE(decoded.cloud->data.empty());
+}
+
+TEST_F(TestDracoEncode, NormalizesEmptyCloudMetadata) {
+  auto zero_width = makeRawCloud(0);
+  zero_width.height = 2;
+  zero_width.row_step = 16;
+  auto zero_height = makeRawCloud(1);
+  zero_height.height = 0;
+  zero_height.data.clear();
+
+  for (const auto & original : {zero_width, zero_height}) {
+    const auto encoded = encodeCloud(original);
+    ASSERT_TRUE(encoded.accepted) << encoded.error;
+    ASSERT_TRUE(encoded.message.has_value());
+    const auto & compressed = *encoded.message;
+    EXPECT_TRUE((compressed.width == 0 && compressed.row_step == 0) || compressed.height == 0);
+    EXPECT_EQ(compressed.width, original.width);
+    EXPECT_EQ(compressed.height, original.height);
+    EXPECT_TRUE(compressed.compressed_data.empty());
+  }
+}
+
+TEST_F(TestDracoEncode, RejectsNonEmptyPayloadForEmptyCloud) {
+  auto zero_width = makeRawCloud(0);
+  zero_width.height = 2;
+  zero_width.row_step = 16;
+  zero_width.data.push_back(0);
+  auto zero_height = makeRawCloud(1);
+  zero_height.height = 0;
+
+  for (const auto & original : {zero_width, zero_height}) {
+    EXPECT_FALSE(encodeCloud(original).accepted);
+  }
+}
+
+TEST_F(TestDracoEncode, RoundTrips64BitIntegerFields) {
+  for (const uint8_t datatype : {PointField::INT64, PointField::UINT64}) {
+    auto cloud = makeRawCloud(1);
+    cloud.point_step = 32;
+    cloud.row_step = 32;
+    cloud.data.resize(32);
+    cloud.fields.push_back(makeField("timestamp", 16, datatype, 2));
+    const uint64_t values[2] = {0x0000000100000002ULL, 0xFEDCBA9876543210ULL};
+    memcpy(cloud.data.data() + 16, values, sizeof(values));
+
+    const auto encoded = encodeCloud(cloud);
+    ASSERT_TRUE(encoded.accepted) << "Datatype " << static_cast<uint32_t>(datatype) <<
+      ": " << encoded.error;
+    ASSERT_TRUE(encoded.message.has_value());
+    const auto decoded = decodeCloud(encoded.message.value());
+    ASSERT_TRUE(decoded.accepted) << "Datatype " << static_cast<uint32_t>(datatype) <<
+      ": " << decoded.error;
+    ASSERT_NE(decoded.cloud, nullptr);
+
+    uint64_t decoded_values[2] = {};
+    memcpy(decoded_values, decoded.cloud->data.data() + 16, sizeof(decoded_values));
+    EXPECT_EQ(decoded_values[0], values[0]) << "Datatype " << static_cast<uint32_t>(datatype);
+    EXPECT_EQ(decoded_values[1], values[1]) << "Datatype " << static_cast<uint32_t>(datatype);
+  }
+}
+
+TEST_F(TestDracoEncode, RoundTrips64BitIntegerColorFields) {
+  for (const uint8_t datatype : {PointField::INT64, PointField::UINT64}) {
+    auto cloud = makeRawCloud(1);
+    cloud.point_step = 20;
+    cloud.row_step = 20;
+    cloud.data.resize(20);
+    cloud.fields.back() = makeField("rgb", 12, datatype);
+    const uint64_t value = 0xFEDCBA9876543210ULL;
+    memcpy(cloud.data.data() + 12, &value, sizeof(value));
+
+    const auto encoded = encodeCloud(cloud);
+    ASSERT_TRUE(encoded.accepted) << "Datatype " << static_cast<uint32_t>(datatype) <<
+      ": " << encoded.error;
+    ASSERT_TRUE(encoded.message.has_value());
+    const auto decoded = decodeCloud(encoded.message.value());
+    ASSERT_TRUE(decoded.accepted) << "Datatype " << static_cast<uint32_t>(datatype) <<
+      ": " << decoded.error;
+    ASSERT_NE(decoded.cloud, nullptr);
+
+    uint64_t decoded_value = 0;
+    memcpy(&decoded_value, decoded.cloud->data.data() + 12, sizeof(decoded_value));
+    EXPECT_EQ(decoded_value, value) << "Datatype " << static_cast<uint32_t>(datatype);
+  }
+}
+
+TEST_F(TestDracoEncode, RoundTripsBoolField) {
+  auto cloud = makeRawCloud(1);
+  cloud.point_step = 17;
+  cloud.row_step = 17;
+  cloud.data.resize(17);
+  cloud.fields.push_back(makeField("valid", 16, PointField::BOOL));
+  cloud.data[16] = 1;
+
+  const auto encoded = encodeCloud(cloud);
+  ASSERT_TRUE(encoded.accepted) << encoded.error;
+  const auto decoded = decodeCloud(encoded.message.value());
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+  ASSERT_EQ(decoded.cloud->data.size(), 17u);
+  EXPECT_EQ(decoded.cloud->data[16], 1u);
+  EXPECT_EQ(decoded.cloud->fields.at(4).datatype, PointField::BOOL);
+}
+
 TEST_F(TestDracoEncode, RoundTripsThroughSubscriber) {
   const auto encoded = encodeCloud(makeRawCloud());
   ASSERT_TRUE(encoded.accepted) << encoded.error;
@@ -467,7 +756,8 @@ TEST_F(TestDracoEncode, RoundTripsThroughSubscriber) {
   expectNear(expected, *decoded.cloud, 3);
 }
 
-// A padded cloud (the rows are longer than the points in them) is legal and must survive.
+// A padded cloud (the rows are longer than the points in them) is legal and must survive
+// with every point at the right position - the padding has to be removed before encoding.
 TEST_F(TestDracoEncode, AcceptsPaddedRows) {
   auto cloud = makeRawCloud();
   cloud.height = 2;
@@ -482,6 +772,318 @@ TEST_F(TestDracoEncode, AcceptsPaddedRows) {
   }
   const auto encoded = encodeCloud(cloud);
   ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+  const auto decoded = decodeCloud(encoded.message.value());
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+
+  std::vector<float> expected;
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    expected.push_back(static_cast<float>(point));
+    expected.push_back(static_cast<float>(2 * point));
+    expected.push_back(static_cast<float>(3 * point));
+  }
+  expectNear(expected, *decoded.cloud, 3);
+}
+
+TEST_F(TestDracoEncode, RepacksPaddedRowsBeforeFilteringNonDenseCloud) {
+  PointCloud2 cloud;
+  cloud.width = 1;
+  cloud.height = 2;
+  cloud.point_step = 16;
+  cloud.row_step = 32;
+  cloud.is_dense = false;
+  cloud.fields = {
+    makeField("x", 0, PointField::FLOAT32),
+    makeField("y", 4, PointField::FLOAT32),
+    makeField("z", 8, PointField::FLOAT32),
+    makeField("rgb", 12, PointField::FLOAT32),
+  };
+  cloud.data.assign(2 * cloud.row_step, 0);
+  const float first[4] = {1.0f, 2.0f, 3.0f, 0.5f};
+  const float second[4] = {4.0f, 5.0f, 6.0f, 0.5f};
+  memcpy(cloud.data.data(), first, sizeof(first));
+  memcpy(cloud.data.data() + cloud.row_step, second, sizeof(second));
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  memcpy(cloud.data.data() + cloud.point_step, &nan, sizeof(nan));
+
+  const auto encoded = encodeCloud(cloud);
+  ASSERT_TRUE(encoded.accepted) << encoded.error;
+  const auto decoded = decodeCloud(encoded.message.value());
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+  ASSERT_EQ(decoded.cloud->width, 2u);
+  ASSERT_EQ(decoded.cloud->data.size(), 32u);
+  expectNear({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, *decoded.cloud, 3);
+}
+
+// The color tweak always builds an attribute of 4 bytes per color, so a UINT8 "rgb" field
+// is narrower than the attribute. The encoder would read past the end of the field and the
+// resulting stream could never pass the decoder again. This also covers the grayscale mode
+// of ctu-vras/point_cloud_color, whose field_type parameter can turn the "rgb" field into
+// a single UINT8 or UINT16 value - such a cloud carries no color for the codec and is
+// rejected instead of being read out of bounds.
+TEST_F(TestDracoEncode, RejectsRgbFieldNarrowerThanItsAttribute) {
+  auto cloud = makeRawCloud();
+  cloud.fields.at(3).datatype = PointField::UINT8;   // the 4 byte rgb float is now one byte
+  EXPECT_FALSE(encodeCloud(cloud).accepted);
+
+  auto rgba = makeRawCloud();
+  rgba.fields.at(3) = makeField("rgba", 12, PointField::UINT16, 2);   // 4 bytes for 8 byte attr
+  EXPECT_FALSE(encodeCloud(rgba).accepted);
+}
+
+// A FLOAT64 field must not leave the 64-bit color tweak enabled for the next field.
+// This FLOAT32 color attribute fits exactly; retaining the tweak would double its width and
+// incorrectly reject the cloud.
+TEST_F(TestDracoEncode, ResetsColorTweakAfterFloat64Field) {
+  auto cloud = makeRawCloud(4);
+  cloud.point_step = 16;
+  cloud.row_step = 16 * 4;
+  cloud.data.assign(16 * 4, 0);
+  cloud.fields = {
+    makeField("intensity", 0, PointField::FLOAT64),
+    makeField("rgb", 12, PointField::FLOAT32),
+  };
+  const auto encoded = encodeCloud(cloud);
+  ASSERT_TRUE(encoded.accepted) << encoded.error;
+  const auto decoded = decodeCloud(encoded.message.value());
+  EXPECT_TRUE(decoded.accepted) << decoded.error;
+}
+
+// DepthAI, Intel RealSense and the Odin driver all publish a colored
+// cloud the same way: FLOAT32 x, y, z followed by a FLOAT32 "rgb" field whose value is a
+// packed 0x00RRGGBB integer reinterpreted as a float. The codec stores the four bytes of
+// the field as the color attribute and must deliver them back unchanged.
+TEST_F(TestDracoEncode, AcceptsPackedRgbFloatCloudFromSensors) {
+  const auto encoded = encodeCloud(makePackedColorCloud(0x00));
+  ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+  const auto decoded = decodeCloud(encoded.message.value());
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    EXPECT_EQ(readPackedColor(*decoded.cloud, point, 12), packedColorOf(point))
+      << "Color of point " << point << " did not survive the round trip.";
+  }
+}
+
+// The Odin driver never sets is_dense on its rgb cloud (it defaults to false) and
+// RealSense marks its ordered clouds as non-dense, so the packed layout above also has
+// to pass the invalid point filter, which reads x, y, z as floats before the fields are
+// otherwise validated.
+TEST_F(TestDracoEncode, AcceptsNonDensePackedRgbFloatCloud) {
+  auto cloud = makePackedColorCloud(0x00);
+  cloud.is_dense = false;
+  const auto encoded = encodeCloud(cloud);
+  ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+  const auto decoded = decodeCloud(encoded.message.value());
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    EXPECT_EQ(readPackedColor(*decoded.cloud, point, 12), packedColorOf(point))
+      << "Color of point " << point << " did not survive the round trip.";
+  }
+}
+
+// Ouster driver publishes colored clouds through the pcl point types "xyzrgb" and "xyzrgba"
+// (pcl::PointXYZRGB / pcl::PointXYZRGBA): FLOAT32 x, y, z followed by a UINT32 "rgb"
+// field holding the packed color - an integer field, unlike the float-packed layouts
+// above, so the codec has to recognize the color by the field name alone. The
+// "color_point" point type (ouster_ros::ColorPoint) carries the color the same way,
+// as an additional UINT32 "rgb" field next to the intensity and timestamp fields.
+TEST_F(TestDracoEncode, AcceptsOusterXyzRgbCloud) {
+  // xyzrgb: pcl::PointXYZRGB, the alpha byte is zero.
+  {
+    auto cloud = makePackedColorCloud(0x00);
+    cloud.fields.at(3).datatype = PointField::UINT32;
+    const auto encoded = encodeCloud(cloud);
+    ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+    const auto decoded = decodeCloud(encoded.message.value());
+    ASSERT_TRUE(decoded.accepted) << decoded.error;
+    ASSERT_NE(decoded.cloud, nullptr);
+
+    for (uint32_t point = 0; point < kNumPoints; ++point) {
+      EXPECT_EQ(readPackedColor(*decoded.cloud, point, 12), packedColorOf(point))
+        << "Color of point " << point << " did not survive the round trip.";
+    }
+  }
+  // xyzrgba: pcl::PointXYZRGBA, an opaque alpha byte shares the uint32 with the color.
+  {
+    auto cloud = makePackedColorCloud(0xFF);
+    cloud.fields.at(3).datatype = PointField::UINT32;
+    const auto encoded = encodeCloud(cloud);
+    ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+    const auto decoded = decodeCloud(encoded.message.value());
+    ASSERT_TRUE(decoded.accepted) << decoded.error;
+    ASSERT_NE(decoded.cloud, nullptr);
+
+    for (uint32_t point = 0; point < kNumPoints; ++point) {
+      EXPECT_EQ(readPackedColor(*decoded.cloud, point, 12), 0xFF000000u | packedColorOf(point))
+        << "Color of point " << point << " did not survive the round trip.";
+    }
+  }
+}
+
+// ctu-vras/point_cloud_color packs its FLOAT32 "rgb" field differently: 0xFFRRGGBB with
+// an opaque alpha byte in the most significant position. The codec reads the whole field
+// as four color components, so the alpha byte has to survive the round trip as well.
+TEST_F(TestDracoEncode, AcceptsPointColorPackedRgbWithAlphaByte) {
+  const auto encoded = encodeCloud(makePackedColorCloud(0xFF));
+  ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+  const auto decoded = decodeCloud(encoded.message.value());
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    const uint32_t expected = 0xFF000000u | packedColorOf(point);
+    EXPECT_EQ(readPackedColor(*decoded.cloud, point, 12), expected)
+      << "Color of point " << point << " did not survive the round trip.";
+  }
+}
+
+// rviz2's PointCloud2 display resolves the color of a point with one of its color
+// transformers (point_cloud_transformer_factory.cpp in the rviz repository):
+//  - "RGB8" reads a field named exactly "rgb" or "rgba" of datatype INT32, UINT32 or
+//    FLOAT32 and reinterprets its four bytes as packed R, G, B, taking the alpha from
+//    the top byte when the field is named "rgba" (rgb8_pc_transformer.cpp); a field
+//    named "rgba" also switches the display into per-point alpha mode.
+//  - "RGBF32" reads three separate FLOAT32 fields named "r", "g" and "b"
+//    (rgbf32_pc_transformer.cpp).
+// The tests below cover every layout an rviz2 display can pick up; the packed float and
+// integer layouts of the sensor drivers above are the "rgb" half of the RGB8 approach.
+TEST_F(TestDracoEncode, AcceptsRvizRgb8ColorFieldVariants)
+{
+  // "rgb" name with UINT32 datatype
+  {
+    auto cloud = makePackedColorCloud(0x00);
+    cloud.fields.at(3) = makeField("rgb", 12, PointField::UINT32);
+    const auto encoded = encodeCloud(cloud);
+    ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+    const auto decoded = decodeCloud(encoded.message.value());
+    ASSERT_TRUE(decoded.accepted) << decoded.error;
+    ASSERT_NE(decoded.cloud, nullptr);
+
+    for (uint32_t point = 0; point < kNumPoints; ++point) {
+      EXPECT_EQ(readPackedColor(*decoded.cloud, point, 12), packedColorOf(point))
+        << "Color of point " << point << " did not survive the round trip.";
+    }
+  }
+  // "rgba" name with UINT32 datatype: rviz reads the alpha from the most significant byte.
+  {
+    auto cloud = makePackedColorCloud(0xFF);
+    cloud.fields.at(3) = makeField("rgba", 12, PointField::UINT32);
+    const auto encoded = encodeCloud(cloud);
+    ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+    const auto decoded = decodeCloud(encoded.message.value());
+    ASSERT_TRUE(decoded.accepted) << decoded.error;
+    ASSERT_NE(decoded.cloud, nullptr);
+
+    for (uint32_t point = 0; point < kNumPoints; ++point) {
+      EXPECT_EQ(readPackedColor(*decoded.cloud, point, 12), 0xFF000000u | packedColorOf(point))
+        << "Color of point " << point << " did not survive the round trip.";
+    }
+  }
+  // "rgb" name with FLOAT32 datatype: rviz reinterprets the float bits the same way.
+  {
+    auto cloud = makePackedColorCloud(0x00);
+    cloud.fields.at(3).name = "rgb";   // the packed color is already a FLOAT32 field
+    const auto encoded = encodeCloud(cloud);
+    ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+    const auto decoded = decodeCloud(encoded.message.value());
+    ASSERT_TRUE(decoded.accepted) << decoded.error;
+    ASSERT_NE(decoded.cloud, nullptr);
+
+    for (uint32_t point = 0; point < kNumPoints; ++point) {
+      EXPECT_EQ(readPackedColor(*decoded.cloud, point, 12), packedColorOf(point))
+        << "Color of point " << point << " did not survive the round trip.";
+    }
+  }
+  // "rgba" name with FLOAT32 datatype: rviz reinterprets the float bits the same way.
+  {
+    auto cloud = makePackedColorCloud(0xFF);
+    cloud.fields.at(3).name = "rgba";   // the packed color is already a FLOAT32 field
+    const auto encoded = encodeCloud(cloud);
+    ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+    const auto decoded = decodeCloud(encoded.message.value());
+    ASSERT_TRUE(decoded.accepted) << decoded.error;
+    ASSERT_NE(decoded.cloud, nullptr);
+
+    for (uint32_t point = 0; point < kNumPoints; ++point) {
+      EXPECT_EQ(readPackedColor(*decoded.cloud, point, 12), 0xFF000000u | packedColorOf(point))
+        << "Color of point " << point << " did not survive the round trip.";
+    }
+  }
+  // INT32 datatype: rviz accepts a signed word as well, only the bits matter.
+  {
+    auto cloud = makePackedColorCloud(0x00);
+    cloud.fields.at(3).datatype = PointField::INT32;
+    const auto encoded = encodeCloud(cloud);
+    ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+    const auto decoded = decodeCloud(encoded.message.value());
+    ASSERT_TRUE(decoded.accepted) << decoded.error;
+    ASSERT_NE(decoded.cloud, nullptr);
+
+    for (uint32_t point = 0; point < kNumPoints; ++point) {
+      EXPECT_EQ(readPackedColor(*decoded.cloud, point, 12), packedColorOf(point))
+        << "Color of point " << point << " did not survive the round trip.";
+    }
+  }
+}
+
+// The RGBF32 approach of rviz2: the color sits in three separate FLOAT32 fields named
+// "r", "g" and "b" instead of one packed word. The codec maps these names to Draco
+// COLOR attributes (attributeTypes in draco_publisher.cpp), so the channels have to
+// survive the round trip like any other float attribute.
+TEST_F(TestDracoEncode, AcceptsRvizRgbF32ColorChannels)
+{
+  auto cloud = makeRawCloud();
+  cloud.point_step = 24;
+  cloud.row_step = 24 * kNumPoints;
+  cloud.data.assign(static_cast<size_t>(cloud.row_step) * cloud.height, 0);
+  cloud.fields = {
+    makeField("x", 0, PointField::FLOAT32),
+    makeField("y", 4, PointField::FLOAT32),
+    makeField("z", 8, PointField::FLOAT32),
+    makeField("r", 12, PointField::FLOAT32),
+    makeField("g", 16, PointField::FLOAT32),
+    makeField("b", 20, PointField::FLOAT32),
+  };
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    const float values[6] = {
+      static_cast<float>(point), static_cast<float>(2 * point), static_cast<float>(3 * point),
+      static_cast<float>(point) / 10.0f, static_cast<float>(point + 1) / 10.0f,
+      static_cast<float>(point + 2) / 10.0f};
+    memcpy(cloud.data.data() + static_cast<size_t>(point) * 24, values, sizeof(values));
+  }
+  const auto encoded = encodeCloud(cloud);
+  ASSERT_TRUE(encoded.accepted) << encoded.error;
+
+  const auto decoded = decodeCloud(encoded.message.value());
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    EXPECT_NEAR(static_cast<float>(point) / 10.0f, readFloat(*decoded.cloud, point, 12), 1e-2)
+      << "Red channel of point " << point << " did not survive the round trip.";
+    EXPECT_NEAR(
+      static_cast<float>(point + 1) / 10.0f, readFloat(*decoded.cloud, point, 16), 1e-2)
+      << "Green channel of point " << point << " did not survive the round trip.";
+    EXPECT_NEAR(
+      static_cast<float>(point + 2) / 10.0f, readFloat(*decoded.cloud, point, 20), 1e-2)
+      << "Blue channel of point " << point << " did not survive the round trip.";
+  }
 }
 
 TEST_F(TestDracoEncode, AcceptsEmptyCloud) {
@@ -573,6 +1175,25 @@ TEST_F(TestDracoEncode, RejectsNonDenseCloudWithNonFloatXyzAtPointEnd) {
   cloud.fields.at(0).datatype = PointField::UINT8;
   cloud.fields.at(0).offset = cloud.point_step - 1;   // the last byte, read as a FLOAT_32
   EXPECT_FALSE(encodeCloud(cloud).accepted);
+}
+
+// If the invalid-point filter drops every point, the encoder must still produce a message
+// that follows the empty-cloud contract, so that the decoder accepts it.
+TEST_F(TestDracoEncode, RoundTripsCloudWhereAllPointsAreFilteredOut) {
+  auto cloud = makeRawCloud(3);
+  cloud.is_dense = false;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  for (uint32_t point = 0; point < 3; ++point) {
+    memcpy(cloud.data.data() + static_cast<size_t>(point) * 16, &nan, sizeof(nan));
+  }
+  const auto encoded = encodeCloud(cloud);
+  ASSERT_TRUE(encoded.accepted) << encoded.error;
+  ASSERT_TRUE(encoded.message.has_value());
+  EXPECT_TRUE(encoded.message->compressed_data.empty());
+  const auto decoded = decodeCloud(*encoded.message);
+  EXPECT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+  EXPECT_TRUE(decoded.cloud->data.empty());
 }
 
 // A cloud with invalid points is a normal input, the invalid points are just dropped.

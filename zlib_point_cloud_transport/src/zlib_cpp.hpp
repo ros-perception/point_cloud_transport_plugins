@@ -36,7 +36,9 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <string>
 #include <tuple>
+#include <vector>
 
 namespace zlib
 {
@@ -105,6 +107,12 @@ public:
   /// Decompress incoming buffer to DataBlock list.
   std::list<std::shared_ptr<DataBlock>> Process(
     const std::shared_ptr<DataBlock> & compressed_data);
+
+  /// Decompress one complete buffer without exceeding max_output_size bytes.
+  /// Returns false and sets error for malformed input, excessive output, or allocation failure.
+  bool Process(
+    const uint8_t * buffer, std::size_t size, uint64_t max_output_size,
+    std::vector<uint8_t> & output, std::string & error);
 
 private:
   z_stream zs_;

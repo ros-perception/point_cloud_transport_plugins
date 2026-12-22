@@ -42,6 +42,7 @@
 
 #include <point_cloud_transport/simple_publisher_plugin.hpp>
 
+#include <point_cloud_interfaces/point_cloud2_layout.hpp>
 #include <point_cloud_interfaces/msg/compressed_point_cloud2.hpp>
 
 namespace draco_point_cloud_transport
@@ -69,6 +70,10 @@ private:
   tl::expected<std::unique_ptr<draco::PointCloud>, std::string> convertPC2toDraco(
     const sensor_msgs::msg::PointCloud2 & PC2, const std::string & topic, bool deduplicate,
     bool expert_encoding) const;
+
+  tl::expected<std::unique_ptr<draco::PointCloud>, std::string> convertPC2toDraco(
+    const sensor_msgs::msg::PointCloud2 & PC2, const std::string & topic, bool deduplicate,
+    bool expert_encoding, const point_cloud_interfaces::PointCloud2Layout & layout) const;
 
   class DracoPublisherConfig
   {

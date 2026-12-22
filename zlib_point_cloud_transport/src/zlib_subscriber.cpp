@@ -29,12 +29,15 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include <list>
+#include <exception>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <sensor_msgs/msg/point_cloud2.hpp>
+
+#include <point_cloud_interfaces/point_cloud2_layout.hpp>
 
 #include <zlib_point_cloud_transport/zlib_subscriber.hpp>
 
@@ -49,36 +52,50 @@ void ZlibSubscriber::declareParameters()
 ZlibSubscriber::DecodeResult ZlibSubscriber::decodeTyped(
   const point_cloud_interfaces::msg::CompressedPointCloud2 & msg) const
 {
+  const auto layout = point_cloud_interfaces::validatePointCloud2(msg);
+  if (!layout) {
+    return tl::make_unexpected(layout.error());
+  }
+
+  // Short-circuit for empty messages.
+  if (layout->declared_points == 0) {
+    const auto result = std::make_shared<sensor_msgs::msg::PointCloud2>();
+    point_cloud_interfaces::copyCloudMetadata(*result, msg);
+    return result;
+  }
+
+  // Non-empty messages cannot have empty compressed data.
   if (msg.compressed_data.empty()) {
     return tl::make_unexpected("Received compressed Zlib message with zero length.");
   }
-
-  auto result = std::make_shared<sensor_msgs::msg::PointCloud2>();
 
   zlib::Decomp decomp;
   if (!decomp.IsSucc()) {
     return tl::make_unexpected("Zlib decompressor failed to initialize.");
   }
 
-  std::shared_ptr<zlib::DataBlock> data = zlib::AllocateData(msg.compressed_data.size());
-  memcpy(data->ptr, msg.compressed_data.data(), msg.compressed_data.size());
+  std::vector<uint8_t> decompressed;
+  std::string error;
+  if (!decomp.Process(
+    msg.compressed_data.data(), msg.compressed_data.size(),
+    point_cloud_interfaces::kDefaultMaxPointCloud2DataSize, decompressed, error))
+  {
+    return tl::make_unexpected(error);
+  }
+  if (decompressed.size() < layout->declared_bytes) {
+    return tl::make_unexpected(
+      "Zlib: decompressed data is smaller than the declared point cloud layout.");
+  }
 
-  std::list<std::shared_ptr<zlib::DataBlock>> out_data_list;
-  out_data_list = decomp.Process(data);
-
-  std::shared_ptr<zlib::DataBlock> data2 = zlib::ExpandDataList(out_data_list);
-
-  result->data.resize(data2->size);
-  memcpy(result->data.data(), data2->ptr, data2->size);
-
-  result->width = msg.width;
-  result->height = msg.height;
-  result->row_step = msg.row_step;
-  result->point_step = msg.point_step;
-  result->is_bigendian = msg.is_bigendian;
-  result->is_dense = msg.is_dense;
-  result->header = msg.header;
-  result->fields = msg.fields;
+  sensor_msgs::msg::PointCloud2::SharedPtr result;
+  try {
+    result = std::make_shared<sensor_msgs::msg::PointCloud2>();
+    point_cloud_interfaces::copyCloudMetadata(*result, msg);
+    result->data = std::move(decompressed);
+  } catch (const std::exception & e) {
+    return tl::make_unexpected(
+      std::string("Zlib: failed to allocate or copy the point cloud: ") + e.what());
+  }
 
   return result;
 }

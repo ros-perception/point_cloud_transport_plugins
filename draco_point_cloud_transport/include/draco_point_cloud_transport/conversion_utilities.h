@@ -33,20 +33,16 @@
 #ifndef DRACO_POINT_CLOUD_TRANSPORT__CONVERSION_UTILITIES_H_
 #define DRACO_POINT_CLOUD_TRANSPORT__CONVERSION_UTILITIES_H_
 
+#include <point_cloud_interfaces/point_cloud2_layout.hpp>
+
 namespace draco_point_cloud_transport
 {
+
 //! copies header, width, ... between clouds
   template < typename PC1, typename PC2 >
   void copyCloudMetadata(PC1 & target, const PC2 & source)
   {
-    target.header = source.header;
-    target.height = source.height;
-    target.width = source.width;
-    target.fields = source.fields;
-    target.is_bigendian = source.is_bigendian;
-    target.point_step = source.point_step;
-    target.row_step = source.row_step;
-    target.is_dense = source.is_dense;
+    point_cloud_interfaces::copyCloudMetadata(target, source);
   }
 
 }  // namespace draco_point_cloud_transport
