@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -73,10 +74,14 @@ ZstdSubscriber::DecodeResult ZstdSubscriber::decodeTyped(
   if (!this->zstd_context_) {
     return tl::make_unexpected("Zstd decompression context is not initialized.");
   }
+  if (static_cast<uint64_t>(msg.width) * msg.point_step > msg.row_step) {
+    return tl::make_unexpected("Zstd: point cloud row_step is smaller than width * point_step.");
+  }
   if (msg.compressed_data.empty()) {
     return tl::make_unexpected("Received compressed Zstd message with zero length.");
   }
 
+  const uint64_t expected_size = static_cast<uint64_t>(msg.height) * msg.row_step;
   const uint64_t est_decomp_size = ZSTD_getFrameContentSize(
     msg.compressed_data.data(), msg.compressed_data.size());
 
@@ -87,12 +92,19 @@ ZstdSubscriber::DecodeResult ZstdSubscriber::decodeTyped(
     return tl::make_unexpected(
       "Zstd: decompressed size is unknown; streaming frames are not supported.");
   }
+  if (est_decomp_size > expected_size) {
+    return tl::make_unexpected("Zstd: decompressed size exceeds point cloud dimensions.");
+  }
   if (est_decomp_size > sensor_msgs::msg::PointCloud2::_data_type().max_size()) {
     return tl::make_unexpected("Zstd: decompressed size exceeds maximum buffer size.");
   }
 
   auto result = std::make_shared<sensor_msgs::msg::PointCloud2>();
-  result->data.resize(static_cast<size_t>(est_decomp_size));
+  try {
+    result->data.resize(static_cast<size_t>(est_decomp_size));
+  } catch (const std::bad_alloc &) {
+    return tl::make_unexpected("Zstd: failed to allocate decompression buffer.");
+  }
 
   const size_t decomp_size = ZSTD_decompressDCtx(
     this->zstd_context_,
@@ -104,6 +116,10 @@ ZstdSubscriber::DecodeResult ZstdSubscriber::decodeTyped(
   if (ZSTD_isError(decomp_size)) {
     return tl::make_unexpected(
       std::string("Zstd decompression failed: ") + ZSTD_getErrorName(decomp_size));
+  }
+  if (decomp_size != expected_size) {
+    return tl::make_unexpected(
+      "Zstd: decompressed data size does not match point cloud dimensions.");
   }
 
   result->data.resize(decomp_size);

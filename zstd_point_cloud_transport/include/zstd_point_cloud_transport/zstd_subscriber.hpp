@@ -52,6 +52,9 @@ public:
   ZstdSubscriber();
   ~ZstdSubscriber() override;
 
+  ZstdSubscriber(const ZstdSubscriber &) = delete;
+  ZstdSubscriber & operator=(const ZstdSubscriber &) = delete;
+
   std::string getTransportName() const override;
 
   void declareParameters() override;
