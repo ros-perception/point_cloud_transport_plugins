@@ -116,6 +116,14 @@ if(BUILD_TESTING)
     rclcpp::rclcpp
     ${sensor_msgs_TARGETS}
   )
+
+  ament_add_gtest(test_pointcloud2_generic_iterator
+    test/test_pointcloud2_generic_iterator.cpp)
+  target_link_libraries(test_pointcloud2_generic_iterator
+    point_cloud_transport::point_cloud_transport
+    ${PROJECT_NAME}
+    ${sensor_msgs_TARGETS}
+  )
 endif()
 
 ament_export_include_directories(include)
