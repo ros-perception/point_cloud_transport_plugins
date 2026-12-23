@@ -67,7 +67,7 @@ template<typename PointT = float>
 PointCloud2 makeOrganizedCloud(
   uint32_t row_step = static_cast<uint32_t>(8 * sizeof(PointT)))
 {
-  constexpr auto datatype = sensor_msgs::typeAsPointFieldType<PointT>::value;
+  constexpr auto datatype = cras::impl::getFieldType<PointT>();
   constexpr uint32_t value_size = static_cast<uint32_t>(sizeof(PointT));
   constexpr uint32_t point_step = 4 * value_size;
   PointCloud2 cloud;

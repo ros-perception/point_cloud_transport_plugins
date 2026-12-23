@@ -182,6 +182,23 @@ public:
   void copyData(const ::cras::impl::GenericCloudIterator<T> & otherIter) const;
 };
 
+// workaround until https://github.com/ros2/common_interfaces/pull/369 is released
+template<typename PointT>
+constexpr uint8_t getFieldType()
+{
+  if constexpr (std::is_same_v<PointT, uint64_t>) {
+    return sensor_msgs::msg::PointField::UINT64;
+  } else if constexpr (std::is_same_v<PointT, int64_t>) {
+    return sensor_msgs::msg::PointField::INT64;
+  } else if constexpr (std::is_same_v<PointT, double>) {
+    return sensor_msgs::msg::PointField::FLOAT64;
+  } else if constexpr (std::is_same_v<PointT, bool>) {
+    return sensor_msgs::msg::PointField::BOOL;
+  } else {
+    return sensor_msgs::typeAsPointFieldType<PointT>::value;
+  }
+}
+
 }  // namespace impl
 
 template<typename PointT>
@@ -207,7 +224,7 @@ void createFilteredCloud(
         "Cannot filter points from a point cloud without x, y, and z fields.");
     }
     const auto & field = getField(in_cloud, name);
-    const auto expected_field_type = sensor_msgs::typeAsPointFieldType<PointT>::value;
+    const auto expected_field_type = impl::getFieldType<PointT>();
     // we assume x, y, z are PointT channels, so verify that.
     if (field.datatype != expected_field_type) {
       throw std::runtime_error(
