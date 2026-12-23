@@ -90,19 +90,6 @@ std::string ZstdPublisher::getDataType() const
 ZstdPublisher::TypedEncodeResult ZstdPublisher::encodeTyped(
   const sensor_msgs::msg::PointCloud2 & raw) const
 {
-  const auto layout = point_cloud_interfaces::validatePointCloud2(raw);
-  if (!layout) {
-    return tl::make_unexpected(layout.error());
-  }
-
-  // Short-circuit for empty messages.
-  if (layout->declared_points == 0) {
-    point_cloud_interfaces::msg::CompressedPointCloud2 compressed;
-    point_cloud_interfaces::copyCloudMetadata(compressed, raw);
-    compressed.format = getTransportName();
-    return compressed;
-  }
-
   const size_t est_compress_size = ZSTD_compressBound(raw.data.size());
 
   if (est_compress_size > point_cloud_interfaces::kDefaultMaxPointCloud2DataSize) {

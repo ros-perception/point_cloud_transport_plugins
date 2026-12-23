@@ -225,12 +225,7 @@ bool Decomp::Process(
     }
 
     if (result == Z_STREAM_END) {
-      // The end of a stream does not mean the end of the buffer: reject trailing garbage
-      // or a concatenated second stream instead of silently ignoring it.
-      if (zs_.avail_in != 0 || input_offset != size) {
-        error = "Zlib: trailing data after the compressed stream.";
-        return false;
-      }
+      // Even if the stream was not totally consumed, succeed. Thus accept garbage after stream.
       return true;
     }
     if (result != Z_OK) {

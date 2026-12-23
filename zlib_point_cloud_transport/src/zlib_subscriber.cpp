@@ -52,19 +52,7 @@ void ZlibSubscriber::declareParameters()
 ZlibSubscriber::DecodeResult ZlibSubscriber::decodeTyped(
   const point_cloud_interfaces::msg::CompressedPointCloud2 & msg) const
 {
-  const auto layout = point_cloud_interfaces::validatePointCloud2(msg);
-  if (!layout) {
-    return tl::make_unexpected(layout.error());
-  }
-
-  // Short-circuit for empty messages.
-  if (layout->declared_points == 0) {
-    const auto result = std::make_shared<sensor_msgs::msg::PointCloud2>();
-    point_cloud_interfaces::copyCloudMetadata(*result, msg);
-    return result;
-  }
-
-  // Non-empty messages cannot have empty compressed data.
+  // Compressed messages cannot have empty compressed data.
   if (msg.compressed_data.empty()) {
     return tl::make_unexpected("Received compressed Zlib message with zero length.");
   }
@@ -81,10 +69,6 @@ ZlibSubscriber::DecodeResult ZlibSubscriber::decodeTyped(
     point_cloud_interfaces::kDefaultMaxPointCloud2DataSize, decompressed, error))
   {
     return tl::make_unexpected(error);
-  }
-  if (decompressed.size() < layout->declared_bytes) {
-    return tl::make_unexpected(
-      "Zlib: decompressed data is smaller than the declared point cloud layout.");
   }
 
   sensor_msgs::msg::PointCloud2::SharedPtr result;

@@ -58,19 +58,7 @@ std::string ZstdSubscriber::getDataType() const
 ZstdSubscriber::DecodeResult ZstdSubscriber::decodeTyped(
   const point_cloud_interfaces::msg::CompressedPointCloud2 & msg) const
 {
-  const auto layout = point_cloud_interfaces::validatePointCloud2(msg);
-  if (!layout) {
-    return tl::make_unexpected(layout.error());
-  }
-
-  // Short-circuit for empty messages.
-  if (layout->declared_points == 0) {
-    const auto result = std::make_shared<sensor_msgs::msg::PointCloud2>();
-    point_cloud_interfaces::copyCloudMetadata(*result, msg);
-    return result;
-  }
-
-  // Non-empty messages cannot have empty compressed data.
+  // Compressed messages cannot have empty compressed data.
   if (msg.compressed_data.empty()) {
     return tl::make_unexpected("Received compressed Zstd message with zero length.");
   }
@@ -84,10 +72,6 @@ ZstdSubscriber::DecodeResult ZstdSubscriber::decodeTyped(
   if (est_decomp_size == ZSTD_CONTENTSIZE_UNKNOWN) {
     return tl::make_unexpected(
       "Zstd: decompressed size is unknown; streaming frames are not supported.");
-  }
-  if (est_decomp_size < layout->declared_bytes) {
-    return tl::make_unexpected(
-      "Zstd: decompressed data is smaller than the declared point cloud layout.");
   }
 
   // Cap the decompressed size at the maximum point cloud message size.
@@ -115,10 +99,6 @@ ZstdSubscriber::DecodeResult ZstdSubscriber::decodeTyped(
     if (decomp_size > point_cloud_interfaces::kDefaultMaxPointCloud2DataSize) {
       return tl::make_unexpected(
         std::string("Zstd: decompressed size exceeds the maximum point cloud message size."));
-    }
-    if (decomp_size < layout->declared_bytes) {
-      return tl::make_unexpected(
-        "Zstd: decompressed data is smaller than the declared point cloud layout.");
     }
 
     point_cloud_interfaces::copyCloudMetadata(*result, msg);

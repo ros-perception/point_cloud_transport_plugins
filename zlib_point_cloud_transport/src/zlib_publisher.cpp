@@ -85,19 +85,6 @@ void ZlibPublisher::declareParameters(const std::string & base_topic)
 ZlibPublisher::TypedEncodeResult ZlibPublisher::encodeTyped(
   const sensor_msgs::msg::PointCloud2 & raw) const
 {
-  const auto layout = point_cloud_interfaces::validatePointCloud2(raw);
-  if (!layout) {
-    return tl::make_unexpected(layout.error());
-  }
-
-  // Short-circuit for empty messages.
-  if (layout->declared_points == 0) {
-    point_cloud_interfaces::msg::CompressedPointCloud2 compressed;
-    point_cloud_interfaces::copyCloudMetadata(compressed, raw);
-    compressed.format = getTransportName();
-    return compressed;
-  }
-
   zlib::Comp comp(static_cast<zlib::Comp::Level>(this->encode_level_), true);
   if (!comp.IsSucc()) {
     return tl::make_unexpected("Zlib compressor failed to initialize.");

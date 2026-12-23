@@ -471,6 +471,13 @@ tl::expected<std::unique_ptr<draco::PointCloud>, std::string> DracoPublisher::co
 
     rgba_tweak_64bit = field_size == 8;
 
+    // The color tweak stores 4 bytes per color (8 with the 64-bit tweak), so a color field
+    // narrower per component than that cannot carry the tweaked attribute. Encode such a
+    // field as a regular attribute instead of rejecting the whole cloud.
+    if (rgba_tweak && field_size < static_cast<uint64_t>(rgba_tweak_64bit ? 8 : 4)) {
+      rgba_tweak = false;
+    }
+
     // number of components of the Draco attribute. Draco stores it in a signed 8-bit field,
     // so a larger count would be silently truncated to a much smaller attribute.
     const uint64_t num_components = rgba_tweak ? 4 * static_cast<uint64_t>(field.count) :
@@ -571,14 +578,6 @@ DracoPublisher::TypedEncodeResult DracoPublisher::encodeTyped(
     return tl::make_unexpected(layout.error());
   }
 
-  // Short-circuit for empty messages.
-  if (layout->declared_points == 0) {
-    point_cloud_interfaces::msg::CompressedPointCloud2 compressed;
-    copyCloudMetadata(compressed, raw);
-    compressed.format = getTransportName();
-    return compressed;
-  }
-
   const auto draco_max_index = std::numeric_limits<draco::PointIndex::ValueType>::max();
   static_assert(draco_max_index <= std::numeric_limits<uint64_t>::max());
 
@@ -642,14 +641,6 @@ DracoPublisher::TypedEncodeResult DracoPublisher::encodeTyped(
     layout = point_cloud_interfaces::validatePointCloud2(*rawCleaned);
     if (!layout) {
       return tl::make_unexpected(layout.error());
-    }
-
-    // If all points were invalid, short-circuit to empty cloud.
-    if (layout->declared_points == 0) {
-      point_cloud_interfaces::msg::CompressedPointCloud2 compressed;
-      copyCloudMetadata(compressed, *rawCleaned);
-      compressed.format = getTransportName();
-      return compressed;
     }
   }
 

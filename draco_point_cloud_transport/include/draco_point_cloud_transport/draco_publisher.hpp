@@ -48,6 +48,13 @@
 namespace draco_point_cloud_transport
 {
 
+/**
+ * \brief image_transport publisher that encodes PointCloud2 messages into CompressedPointCloud2
+ *        messages using Draco.
+ * \note The metadata of the pointcloud (width, row step etc.) are checked for consistency.
+ * \note If the raw pointcloud buffer is longer than it should be according to the metadata, it
+ *       is still accepted.
+ */
 class DracoPublisher
   : public point_cloud_transport::SimplePublisherPlugin<
     point_cloud_interfaces::msg::CompressedPointCloud2>

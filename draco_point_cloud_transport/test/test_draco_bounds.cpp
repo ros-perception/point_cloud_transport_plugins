@@ -649,9 +649,12 @@ TEST_F(TestDracoEncode, NormalizesEmptyCloudMetadata) {
     ASSERT_TRUE(encoded.message.has_value());
     const auto & compressed = *encoded.message;
     EXPECT_TRUE((compressed.width == 0 && compressed.row_step == 0) || compressed.height == 0);
-    EXPECT_EQ(compressed.width, original.width);
-    EXPECT_EQ(compressed.height, original.height);
-    EXPECT_TRUE(compressed.compressed_data.empty());
+    EXPECT_EQ(compressed.point_step, original.point_step);
+    EXPECT_FALSE(compressed.compressed_data.empty());
+    const auto decoded = decodeCloud(compressed);
+    ASSERT_TRUE(decoded.accepted) << decoded.error;
+    ASSERT_NE(decoded.cloud, nullptr);
+    EXPECT_TRUE(decoded.cloud->data.empty());
   }
 }
 
@@ -817,20 +820,53 @@ TEST_F(TestDracoEncode, RepacksPaddedRowsBeforeFilteringNonDenseCloud) {
   expectNear({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, *decoded.cloud, 3);
 }
 
-// The color tweak always builds an attribute of 4 bytes per color, so a UINT8 "rgb" field
-// is narrower than the attribute. The encoder would read past the end of the field and the
-// resulting stream could never pass the decoder again. This also covers the grayscale mode
-// of ctu-vras/point_cloud_color, whose field_type parameter can turn the "rgb" field into
-// a single UINT8 or UINT16 value - such a cloud carries no color for the codec and is
-// rejected instead of being read out of bounds.
-TEST_F(TestDracoEncode, RejectsRgbFieldNarrowerThanItsAttribute) {
+// The color tweak stores 4 bytes per color (8 with the 64-bit tweak), so a color field
+// narrower per component than that cannot carry the tweaked attribute. The encoder then
+// disables the tweak and stores the field as a regular attribute, so the cloud still
+// round-trips unchanged. This also covers the grayscale mode of ctu-vras/point_cloud_color,
+// whose field_type parameter can turn the "rgb" field into a single UINT8 or UINT16 value.
+TEST_F(TestDracoEncode, RoundTripsRgbFieldNarrowerThanColorTweak) {
   auto cloud = makeRawCloud();
   cloud.fields.at(3).datatype = PointField::UINT8;   // the 4 byte rgb float is now one byte
-  EXPECT_FALSE(encodeCloud(cloud).accepted);
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    cloud.data[static_cast<size_t>(point) * 16 + 12] = static_cast<uint8_t>(point + 1);
+  }
+  const auto encoded = encodeCloud(cloud);
+  ASSERT_TRUE(encoded.accepted) << encoded.error;
+  const auto decoded = decodeCloud(encoded.message.value());
+  ASSERT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    EXPECT_EQ(decoded.cloud->data[static_cast<size_t>(point) * 16 + 12],
+      static_cast<uint8_t>(point + 1)) << "Color byte of point " << point <<
+      " did not survive the round trip.";
+  }
 
   auto rgba = makeRawCloud();
-  rgba.fields.at(3) = makeField("rgba", 12, PointField::UINT16, 2);   // 4 bytes for 8 byte attr
-  EXPECT_FALSE(encodeCloud(rgba).accepted);
+  rgba.fields.at(3) = makeField("rgba", 12, PointField::UINT16, 2);   // 4 bytes, tweak needs 8
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    const uint16_t values[2] = {static_cast<uint16_t>(point + 1),
+      static_cast<uint16_t>(2 * point + 1)};
+    memcpy(&rgba.data[static_cast<size_t>(point) * 16 + 12], values, sizeof(values));
+  }
+  const auto encoded_rgba = encodeCloud(rgba);
+  ASSERT_TRUE(encoded_rgba.accepted) << encoded_rgba.error;
+  const auto decoded_rgba = decodeCloud(encoded_rgba.message.value());
+  ASSERT_TRUE(decoded_rgba.accepted) << decoded_rgba.error;
+  ASSERT_NE(decoded_rgba.cloud, nullptr);
+  for (uint32_t point = 0; point < kNumPoints; ++point) {
+    const uint16_t expected[2] = {static_cast<uint16_t>(point + 1),
+      static_cast<uint16_t>(2 * point + 1)};
+    uint16_t actual = 0;
+    memcpy(&actual, &decoded_rgba.cloud->data[static_cast<size_t>(point) * 16 + 12],
+      sizeof(actual));
+    EXPECT_EQ(actual, expected[0]) << "Color of point " << point <<
+      " did not survive the round trip.";
+    memcpy(&actual, &decoded_rgba.cloud->data[static_cast<size_t>(point) * 16 + 14],
+      sizeof(actual));
+    EXPECT_EQ(actual, expected[1]) << "Color of point " << point <<
+      " did not survive the round trip.";
+  }
 }
 
 // A FLOAT64 field must not leave the 64-bit color tweak enabled for the next field.
@@ -1177,8 +1213,8 @@ TEST_F(TestDracoEncode, RejectsNonDenseCloudWithNonFloatXyzAtPointEnd) {
   EXPECT_FALSE(encodeCloud(cloud).accepted);
 }
 
-// If the invalid-point filter drops every point, the encoder must still produce a message
-// that follows the empty-cloud contract, so that the decoder accepts it.
+// If the invalid-point filter drops every point, the encoder must still produce a decodable
+// empty message.
 TEST_F(TestDracoEncode, RoundTripsCloudWhereAllPointsAreFilteredOut) {
   auto cloud = makeRawCloud(3);
   cloud.is_dense = false;
@@ -1189,7 +1225,7 @@ TEST_F(TestDracoEncode, RoundTripsCloudWhereAllPointsAreFilteredOut) {
   const auto encoded = encodeCloud(cloud);
   ASSERT_TRUE(encoded.accepted) << encoded.error;
   ASSERT_TRUE(encoded.message.has_value());
-  EXPECT_TRUE(encoded.message->compressed_data.empty());
+  EXPECT_FALSE(encoded.message->compressed_data.empty());
   const auto decoded = decodeCloud(*encoded.message);
   EXPECT_TRUE(decoded.accepted) << decoded.error;
   ASSERT_NE(decoded.cloud, nullptr);

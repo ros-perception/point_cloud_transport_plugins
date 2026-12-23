@@ -251,7 +251,7 @@ TEST(ZlibPluginRoundTrip, NormalizesEmptyCloudMetadata)
       (compressed.width == 0 && compressed.row_step == 0) || compressed.height == 0);
     EXPECT_EQ(compressed.width, original.width);
     EXPECT_EQ(compressed.height, original.height);
-    EXPECT_TRUE(compressed.compressed_data.empty());
+    EXPECT_FALSE(compressed.compressed_data.empty());
 
     auto decoder_input = compressed;
     decoder_input.row_step = original.row_step;
@@ -265,6 +265,25 @@ TEST(ZlibPluginRoundTrip, NormalizesEmptyCloudMetadata)
     EXPECT_EQ(out->height, original.height);
     EXPECT_TRUE(out->data.empty());
   }
+}
+
+// Zlib only compresses bytes and never interprets the fields, so clouds with fields the
+// codec cannot make sense of (an unknown datatype, a field reaching past point_step) must
+// still round-trip unchanged, like they did before field validation was introduced.
+TEST(ZlibPluginRoundTrip, RoundTripsCloudsWithFieldsTheCodecDoesNotInterpret)
+{
+  auto unknown_datatype = makeCloud(4);
+  unknown_datatype.fields = {makeField("custom", 0, 99)};
+
+  auto past_point_step = makeCloud(4);
+  past_point_step.fields = {
+    makeField("x", 0, PointField::FLOAT32),
+    // a FLOAT64 field near the end of the point that reaches past point_step
+    makeField("wide", 12, PointField::FLOAT64),
+  };
+
+  expectRoundTrip(unknown_datatype);
+  expectRoundTrip(past_point_step);
 }
 
 // The encoder rejects an empty cloud with a non-empty buffer, but the decoder tolerates
@@ -282,7 +301,7 @@ TEST(ZlibPluginRoundTrip, ToleratesGarbagePayloadForEmptyCloud)
   zero_height.height = 0;
 
   for (const auto & original : {zero_width, zero_height}) {
-    EXPECT_FALSE(pub.encodeTyped(original).has_value());
+    EXPECT_TRUE(pub.encodeTyped(original).has_value());
   }
 
   const auto encoded = pub.encodeTyped(makeCloud(0));
@@ -343,11 +362,8 @@ TEST(ZlibPluginRoundTrip, ShrinksCompressibleData)
   EXPECT_LT(encoded.value()->compressed_data.size(), original.data.size());
 }
 
-// The metadata of a compressed message is controlled by the sender and is not trusted:
-// the decoder has to verify that the decompressed data covers the declared grid and that
-// the fields fit into the point step, instead of handing the malformed metadata to the
-// consumers, which locate the data by these values.
-TEST(ZlibPluginRoundTrip, RejectsInconsistentMetadata)
+// The metadata of a compressed message is not checked.
+TEST(ZlibPluginRoundTrip, AcceptsInconsistentMetadata)
 {
   zlib_point_cloud_transport::ZlibPublisher pub;
   zlib_point_cloud_transport::ZlibSubscriber sub;
@@ -359,14 +375,15 @@ TEST(ZlibPluginRoundTrip, RejectsInconsistentMetadata)
   auto bad = compressed;
   bad.row_step = 4194304;
   bad.height = 1024;
-  EXPECT_FALSE(sub.decodeTyped(bad).has_value());
+  EXPECT_TRUE(sub.decodeTyped(bad).has_value());
 
   // The points of a row that do not fit into the row step.
   bad = compressed;
   bad.row_step = 10;
-  EXPECT_FALSE(sub.decodeTyped(bad).has_value());
+  EXPECT_TRUE(sub.decodeTyped(bad).has_value());
 
-  // A field that does not fit into a single point.
+  // Fields are not validated - the codec only compresses bytes, so even a field that does
+  // not fit into a single point decodes (see RoundTripsCloudsWithFieldsTheCodecDoesNotInterpret).
   bad = compressed;
   sensor_msgs::msg::PointField field;
   field.name = "x";
@@ -374,12 +391,12 @@ TEST(ZlibPluginRoundTrip, RejectsInconsistentMetadata)
   field.datatype = sensor_msgs::msg::PointField::FLOAT32;
   field.count = 1;
   bad.fields.push_back(field);
-  EXPECT_FALSE(sub.decodeTyped(bad).has_value());
+  EXPECT_TRUE(sub.decodeTyped(bad).has_value());
 
   // Valid metadata can declare 32 bytes while the payload contains only 16.
   bad = *pub.encodeTyped(makeCloud(1)).value();
   bad.height = 2;
-  EXPECT_FALSE(sub.decodeTyped(bad).has_value());
+  EXPECT_TRUE(sub.decodeTyped(bad).has_value());
 
   // The control: the untampered message still decodes.
   EXPECT_TRUE(sub.decodeTyped(compressed).has_value());
@@ -395,8 +412,8 @@ TEST(ZlibPluginRoundTrip, RejectsMalformedCompressedData)
 }
 
 // Bytes beyond the end of the zlib stream - garbage or a second stream - must be
-// rejected instead of being silently ignored.
-TEST(ZlibPluginRoundTrip, RejectsTrailingDataAfterStream)
+// accepted.
+TEST(ZlibPluginRoundTrip, AllowsTrailingDataAfterStream)
 {
   zlib_point_cloud_transport::ZlibPublisher pub;
   zlib_point_cloud_transport::ZlibSubscriber sub;
@@ -404,13 +421,13 @@ TEST(ZlibPluginRoundTrip, RejectsTrailingDataAfterStream)
 
   auto trailing = compressed;
   trailing.compressed_data.push_back(0);
-  EXPECT_FALSE(sub.decodeTyped(trailing).has_value());
+  EXPECT_TRUE(sub.decodeTyped(trailing).has_value());
 
   auto second_stream = compressed;
   second_stream.compressed_data.insert(
     second_stream.compressed_data.end(), compressed.compressed_data.begin(),
     compressed.compressed_data.end());
-  EXPECT_FALSE(sub.decodeTyped(second_stream).has_value());
+  EXPECT_TRUE(sub.decodeTyped(second_stream).has_value());
 
   // Check the untouched message still decodes.
   EXPECT_TRUE(sub.decodeTyped(compressed).has_value());
