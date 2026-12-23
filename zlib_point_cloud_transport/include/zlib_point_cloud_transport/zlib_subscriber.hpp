@@ -44,9 +44,8 @@ namespace zlib_point_cloud_transport
 
 /**
  * \brief image_transport subscriber that decodes CompressedPointCloud2 messages using ZLib.
- * \note The metadata of the pointcloud (width, row step etc.) are not checked for consistency.
- * \note If the compressed pointcloud buffer is longer than it should be according to the metadata,
- *       it is still accepted.
+ * \note Point cloud layout and decompressed size are checked, but fields are not interpreted.
+ * \note Compressed data following the first Zlib stream is ignored.
  */
 class ZlibSubscriber
   : public point_cloud_transport::SimpleSubscriberPlugin<

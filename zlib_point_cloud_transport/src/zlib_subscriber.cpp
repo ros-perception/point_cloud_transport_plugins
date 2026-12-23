@@ -29,8 +29,10 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,6 +47,28 @@
 
 namespace zlib_point_cloud_transport
 {
+namespace
+{
+
+// A DEFLATE match emits at most 258 bytes for about 2 bits, giving a theoretical
+// 1032:1 expansion ratio. Allow almost 10x headroom over that bound.
+constexpr uint64_t kMaxDecompressionRatio = 10000;
+
+bool exceedsExpansionRatio(const uint64_t decompressed_size, const uint64_t compressed_size)
+{
+  if (decompressed_size == 0) {
+    return false;
+  }
+  if (compressed_size == 0) {
+    return true;
+  }
+  // Equivalent to decompressed_size > compressed_size * kMaxDecompressionRatio, without
+  // overflowing the multiplication.
+  return (decompressed_size - 1) / compressed_size >= kMaxDecompressionRatio;
+}
+
+}  // namespace
+
 void ZlibSubscriber::declareParameters()
 {
 }
@@ -57,6 +81,18 @@ ZlibSubscriber::DecodeResult ZlibSubscriber::decodeTyped(
     return tl::make_unexpected("Received compressed Zlib message with zero length.");
   }
 
+  const auto layout = point_cloud_interfaces::validatePointCloud2Layout(
+    msg.width, msg.height, msg.point_step, msg.row_step, std::nullopt);
+  if (!layout) {
+    return tl::make_unexpected("Zlib: invalid point cloud layout: " + layout.error());
+  }
+
+  // Protect against decompression bombs.
+  const auto compressed_size = static_cast<uint64_t>(msg.compressed_data.size());
+  if (exceedsExpansionRatio(layout->declared_bytes, compressed_size)) {
+    return tl::make_unexpected("Zlib: decompressed size exceeds the expansion ratio limit.");
+  }
+
   zlib::Decomp decomp;
   if (!decomp.IsSucc()) {
     return tl::make_unexpected("Zlib decompressor failed to initialize.");
@@ -66,9 +102,16 @@ ZlibSubscriber::DecodeResult ZlibSubscriber::decodeTyped(
   std::string error;
   if (!decomp.Process(
     msg.compressed_data.data(), msg.compressed_data.size(),
-    point_cloud_interfaces::kDefaultMaxPointCloud2DataSize, decompressed, error))
+    layout->declared_bytes, decompressed, error))
   {
     return tl::make_unexpected(error);
+  }
+
+  const auto decompressed_layout = point_cloud_interfaces::validatePointCloud2Layout(
+    msg.width, msg.height, msg.point_step, msg.row_step, decompressed.size());
+  if (!decompressed_layout) {
+    return tl::make_unexpected(
+      "Zlib: invalid decompressed data layout: " + decompressed_layout.error());
   }
 
   sensor_msgs::msg::PointCloud2::SharedPtr result;

@@ -213,7 +213,7 @@ bool Decomp::Process(
     if (current_size > max_output_size ||
       static_cast<uint64_t>(produced) > max_output_size - current_size)
     {
-      error = "Zlib: decompressed size exceeds the maximum point cloud message size.";
+      error = "Zlib: decompressed size exceeds the configured output limit.";
       return false;
     }
 

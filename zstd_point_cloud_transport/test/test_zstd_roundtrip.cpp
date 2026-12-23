@@ -361,9 +361,8 @@ TEST(ZstdPluginRoundTrip, ShrinksCompressibleData)
   EXPECT_LT(encoded.value()->compressed_data.size(), original.data.size());
 }
 
-// The metadata of a compressed message is controlled by the sender and is not trusted:
-// the decoder ignores them.
-TEST(ZstdPluginRoundTrip, AcceptsInconsistentMetadata)
+// Layout metadata is checked, but fields are opaque to the codec.
+TEST(ZstdPluginRoundTrip, ValidatesLayoutButNotFields)
 {
   zstd_point_cloud_transport::ZstdPublisher pub;
   zstd_point_cloud_transport::ZstdSubscriber sub;
@@ -375,15 +374,19 @@ TEST(ZstdPluginRoundTrip, AcceptsInconsistentMetadata)
   auto bad = compressed;
   bad.row_step = 4194304;
   bad.height = 1024;
-  EXPECT_TRUE(sub.decodeTyped(bad).has_value());
+  EXPECT_FALSE(sub.decodeTyped(bad).has_value());
 
-  // The points of a row that do not fit into the row step.
+  // The points of a row do not fit into the row step.
   bad = compressed;
   bad.row_step = 10;
-  EXPECT_TRUE(sub.decodeTyped(bad).has_value());
+  EXPECT_FALSE(sub.decodeTyped(bad).has_value());
 
-  // Fields are not validated - the codec only compresses bytes, so even a field that does
-  // not fit into a single point decodes (see RoundTripsCloudsWithFieldsTheCodecDoesNotInterpret).
+  // Valid metadata can declare 32 bytes while the payload contains only 16.
+  bad = *pub.encodeTyped(makeCloud(1)).value();
+  bad.height = 2;
+  EXPECT_FALSE(sub.decodeTyped(bad).has_value());
+
+  // Even a field that does not fit into a single point is not interpreted by the codec.
   bad = compressed;
   sensor_msgs::msg::PointField field;
   field.name = "x";
@@ -393,13 +396,31 @@ TEST(ZstdPluginRoundTrip, AcceptsInconsistentMetadata)
   bad.fields.push_back(field);
   EXPECT_TRUE(sub.decodeTyped(bad).has_value());
 
-  // Valid metadata can declare 32 bytes while the payload contains only 16.
-  bad = *pub.encodeTyped(makeCloud(1)).value();
-  bad.height = 2;
-  EXPECT_TRUE(sub.decodeTyped(bad).has_value());
-
   // The control: the untampered message still decodes.
   EXPECT_TRUE(sub.decodeTyped(compressed).has_value());
+}
+
+TEST(ZstdPluginRoundTrip, RejectsPayloadLargerThanLayout)
+{
+  zstd_point_cloud_transport::ZstdPublisher pub;
+  zstd_point_cloud_transport::ZstdSubscriber sub;
+
+  auto compressed = *pub.encodeTyped(makeCloud(2)).value();
+  compressed.width = 1;
+  compressed.row_step = compressed.point_step;
+  EXPECT_FALSE(sub.decodeTyped(compressed).has_value());
+}
+
+TEST(ZstdPluginRoundTrip, RejectsExcessiveExpansionRatio)
+{
+  zstd_point_cloud_transport::ZstdPublisher pub;
+  zstd_point_cloud_transport::ZstdSubscriber sub;
+
+  auto compressed = *pub.encodeTyped(makeCloud(1)).value();
+  compressed.height = 1000000;
+  const auto decoded = sub.decodeTyped(compressed);
+  ASSERT_FALSE(decoded.has_value());
+  EXPECT_NE(decoded.error().find("expansion ratio"), std::string::npos);
 }
 
 // A compressed frame can declare any decompressed size in its header. The decoder must

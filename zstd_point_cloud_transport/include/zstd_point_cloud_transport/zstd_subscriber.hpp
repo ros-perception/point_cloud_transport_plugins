@@ -47,9 +47,8 @@ namespace zstd_point_cloud_transport
 
 /**
  * \brief image_transport subscriber that decodes CompressedPointCloud2 messages using Zstd.
- * \note The metadata of the pointcloud (width, row step etc.) are not checked for consistency.
- * \note If the compressed pointcloud buffer is longer than it should be according to the
- *       internal stream metadata, it is rejected.
+ * \note Point cloud layout and decompressed size are checked, but fields are not interpreted.
+ * \note Frames without a declared decompressed size are rejected.
  */
 class ZstdSubscriber
   : public point_cloud_transport::SimpleSubscriberPlugin<
