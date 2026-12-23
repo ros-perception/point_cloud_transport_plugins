@@ -174,6 +174,33 @@ PointCloud2 makeRawCloud(uint32_t num_points = kNumPoints)
   return cloud;
 }
 
+//! A dense cloud with x, y, z doubles and an rgb float, the intensity field is not there.
+PointCloud2 makeRawCloud64(uint32_t num_points = kNumPoints)
+{
+  PointCloud2 cloud;
+  cloud.header.frame_id = "base_link";
+  cloud.width = num_points;
+  cloud.height = 1;
+  cloud.point_step = 28;
+  cloud.row_step = num_points * 28;
+  cloud.is_dense = true;
+  cloud.data.resize(static_cast<size_t>(num_points) * 28);
+  for (uint32_t point = 0; point < num_points; ++point) {
+    const double value[3] = {static_cast<double>(point), static_cast<double>(2 * point),
+      static_cast<double>(3 * point)};
+    memcpy(cloud.data.data() + point * 28, value, 24);
+    const float rgb_value[1] = {0.5};
+    memcpy(cloud.data.data() + point * 28 + 24, rgb_value, 4);
+  }
+  cloud.fields = {
+    makeField("x", 0, PointField::FLOAT64),
+    makeField("y", 8, PointField::FLOAT64),
+    makeField("z", 16, PointField::FLOAT64),
+    makeField("rgb", 24, PointField::FLOAT32),
+  };
+  return cloud;
+}
+
 //! A cloud in the layout the sensor drivers use, with a packed 0xAARRGGBB color written
 //! into the rgb float of every point, varying with the point index.
 PointCloud2 makePackedColorCloud(const uint8_t alpha, const uint32_t num_points = kNumPoints)
@@ -1242,6 +1269,22 @@ TEST_F(TestDracoEncode, AcceptsNonDenseCloudWithInvalidPoints) {
   ASSERT_TRUE(encoded.accepted) << encoded.error;
   ASSERT_TRUE(encoded.message.has_value());
   EXPECT_EQ(encoded.message->width, kNumPoints - 1);
+}
+
+// Clouds with 64-bit xyz are also accepted (though not compressed very well).
+TEST_F(TestDracoEncode, AcceptsNonDenseCloud64WithInvalidPoints) {
+  auto cloud = makeRawCloud64();
+  cloud.is_dense = false;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  memcpy(cloud.data.data() + 3 * 28, &nan, sizeof(nan));
+  const auto encoded = encodeCloud(cloud);
+  ASSERT_TRUE(encoded.accepted) << encoded.error;
+  ASSERT_TRUE(encoded.message.has_value());
+  EXPECT_EQ(encoded.message->width, kNumPoints - 1);
+  const auto decoded = decodeCloud(*encoded.message);
+  EXPECT_TRUE(decoded.accepted) << decoded.error;
+  ASSERT_NE(decoded.cloud, nullptr);
+  EXPECT_EQ(decoded.cloud->data.size(), cloud.data.size() - 28);
 }
 
 int main(int argc, char ** argv)

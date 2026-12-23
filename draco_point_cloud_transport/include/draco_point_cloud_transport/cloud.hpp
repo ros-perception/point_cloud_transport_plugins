@@ -40,14 +40,13 @@
  * \author Martin Pecka
  */
 
+#include <functional>
 #include <limits>
 #include <string>
 
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/point_field.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
-
-#include "cloud/impl/cloud.hpp"
 
 namespace cras
 {
@@ -69,29 +68,6 @@ typedef ::sensor_msgs::PointCloud2ConstIterator<int> CloudIndexConstIter;
 
 //! \brief Shorthand for sensor_msgs::PointCloud2Modifier.
 typedef ::sensor_msgs::PointCloud2Modifier CloudModifier;
-
-/**
- * \brief GenericCloudIter and GenericCloudConstIter are iterators of fields of types unknown at compile time.
- *
- * \details
- * The iterators allow you to dereference them into an unsigned char, which doesn't however need to be the actual data,
- * as they may span multiple bytes.
- *
- * It adds function rawData() which returns a pointer to the current position in the uchar data stream. You can use
- * reinterpret_cast to transform the data into some desired type and get or set the value. Any kind of data safety is on
- * you.
- *
- * Another provided function is dataAs<Type>() which returns the current iterator position as a pointer to data of the
- * requested type. This function does a basic check that the requested data type has the same size as the type of the
- * iterated field.
- *
- * The non-const iterator also provides method copyData() which can copy the field data from another generic iterator.
- * This can be used to copy fields of types which are not known at compile time.
- */
-typedef ::cras::impl::GenericCloudIterator<> GenericCloudIter;
-
-//! \copydoc ::cras::GenericCloudIter
-typedef ::cras::impl::GenericCloudConstIterator<> GenericCloudConstIter;
 
 /**
  * \brief Return the number of points the given pointcloud contains.
@@ -149,6 +125,13 @@ typedef ::cras::impl::GenericCloudConstIterator<> GenericCloudConstIter;
 [[nodiscard]] size_t sizeOfPointField(const ::sensor_msgs::msg::PointField & field);
 
 /**
+ * \brief Validate the layout of a point cloud.
+ * \param[in] cloud The point cloud to check.
+ * \throws std::runtime_error on validation error
+ */
+void validatePointCloud2(const sensor_msgs::msg::PointCloud2 & cloud);
+
+/**
  * \brief Copy data belonging to the given field from `in` cloud to `out` cloud.
  * \param[in] in The input cloud.
  * \param[out] out The ouptut cloud. It has to be resized to contain at least that many points as the input cloud.
@@ -161,62 +144,91 @@ void copyChannelData(
   const ::cras::Cloud & in, ::cras::Cloud & out,
   const ::std::string & fieldName);
 
+template<typename PointT = float>
+using CloudFilter =
+  std::function<bool(
+      const sensor_msgs::PointCloud2ConstIterator<PointT> &,
+      const sensor_msgs::PointCloud2ConstIterator<PointT> &,
+      const sensor_msgs::PointCloud2ConstIterator<PointT> &,
+      size_t)>;
+
+/**
+ * \brief Create a pointcloud that contains a subset of points of in_cloud defined by
+ * the filter. The result is saved into out_cloud.
+ * \param[in] in_cloud the cloud message to use
+ * \param[out] out_cloud the cloud message to fill
+ * \param[in] keep_organized whether to keep the organized structure of the cloud
+ * \param[in] filter the filter to apply (a boolean lambda expression); the filter is passed the
+ *                   iterators x_it, y_it, z_it and current point index i.
+ *                   Points for which the filter is true are part of the final pointcloud.
+ * \param[in] invalid_value the value to use for invalid points (used when keep_organized is true).
+ * \throws std::runtime_error on error
+ */
+template<typename PointT>
+void createFilteredCloud(
+  const sensor_msgs::msg::PointCloud2 & in_cloud, sensor_msgs::msg::PointCloud2 & out_cloud,
+  bool keep_organized, const CloudFilter<PointT> & filter,
+  PointT invalid_value = std::numeric_limits<PointT>::quiet_NaN());
+
+/**
+ * \brief Create a pointcloud that contains a subset of points of in_cloud defined by
+ * the filter. The result is saved into out_cloud.
+ * \param[in] in_cloud the cloud message to use
+ * \param[in] keep_organized whether to keep the organized structure of the cloud
+ * \param[in] filter the filter to apply (a boolean lambda expression); the filter is passed the
+ *                   iterators x_it, y_it, z_it and current point index i.
+ *                   Points for which the filter is true are part of the final pointcloud.
+ * \param[in] invalid_value the value to use for invalid points (used when keep_organized is true).
+ * \return Output cloud.
+ * \throws std::runtime_error on error
+ */
+template<typename PointT>
+sensor_msgs::msg::PointCloud2 createFilteredCloud(
+  const sensor_msgs::msg::PointCloud2 & in_cloud, bool keep_organized,
+  const CloudFilter<PointT> & filter,
+  PointT invalid_value = std::numeric_limits<PointT>::quiet_NaN());
+
 /**
  * \brief Create a pointcloud that contains a subset of points of `IN` defined by
  * the filter `FILTER`. The result is saved into `OUT`. `FILTER` should be a boolean expression
  * which can use the following: `i`: index of the point, `x_it, y_it, z_it` iterators to XYZ coordinates.
  * Points for which FILTER is true are part of the final pointcloud.
  */
-#define CREATE_FILTERED_CLOUD(IN, OUT, KEEP_ORGANIZED, FILTER) { \
-  const auto inputIsOrganized = (IN).height > 1; \
-  const auto outIsOrganized = (KEEP_ORGANIZED) && inputIsOrganized; \
- \
-  (OUT).header = (IN).header; \
-  (OUT).fields = (IN).fields; \
-  (OUT).point_step = (IN).point_step; \
-  (OUT).height = outIsOrganized ? (IN).height : 1; \
-  (OUT).width = outIsOrganized ? (IN).width : 0; \
- \
-  (OUT).data.resize(0); \
-  (OUT).data.reserve((IN).data.size()); \
- \
-  ::cras::CloudConstIter x_it((IN), "x"); \
-  ::cras::CloudConstIter y_it((IN), "y"); \
-  ::cras::CloudConstIter z_it((IN), "z"); \
- \
-  const auto numPoints = ::cras::numPoints(IN); \
- \
-  if (!outIsOrganized) { \
-  for (size_t i = 0; i < numPoints; ++i, ++x_it, ++y_it, ++z_it) { \
-    if (FILTER) { \
-      size_t from = (i / (IN).width) * (IN).row_step + (i % (IN).width) * (IN).point_step; \
-      size_t to = from + (IN).point_step; \
-      (OUT).data.insert( \
-        (OUT).data.end(), (IN).data.begin() + from, \
-        (IN).data.begin() + to); \
-      (OUT).width++; \
-    } \
-  } \
-  (OUT).is_dense = true; \
-  } else { \
-  (OUT).data.insert((OUT).data.end(), (IN).data.begin(), (IN).data.end()); \
- \
-  ::cras::CloudIter x_out_it((OUT), "x"); \
-  ::cras::CloudIter y_out_it((OUT), "y"); \
-  ::cras::CloudIter z_out_it((OUT), "z"); \
-  const auto invalidValue = std::numeric_limits<float>::quiet_NaN(); \
- \
-  for (size_t i = 0; i < numPoints; \
-    ++i, ++x_it, ++y_it, ++z_it, ++x_out_it, ++y_out_it, ++z_out_it) { \
-    if (!(FILTER)) { \
-      *x_out_it = *y_out_it = *z_out_it = invalidValue; \
-      (OUT).is_dense = false; \
-    } \
-  } \
-  } \
- \
-  (OUT).row_step = (OUT).width * (OUT).point_step; \
-}
+#define CREATE_FILTERED_CLOUD(IN, OUT, KEEP_ORGANIZED, FILTER) do { \
+  cras::createFilteredCloud<float>( \
+  (IN), (OUT), (KEEP_ORGANIZED), \
+  [&](const auto x_it, const auto y_it, const auto z_it, const auto i) {return FILTER;}); \
+} while (false)
+}  // namespace cras
+
+#include "cloud/impl/cloud.hpp"
+
+namespace cras
+{
+
+/**
+ * \brief GenericCloudIter and GenericCloudConstIter are iterators of fields of types unknown at compile time.
+ *
+ * \details
+ * The iterators allow you to dereference them into an unsigned char, which doesn't however need to be the actual data,
+ * as they may span multiple bytes.
+ *
+ * It adds function rawData() which returns a pointer to the current position in the uchar data stream. You can use
+ * reinterpret_cast to transform the data into some desired type and get or set the value. Any kind of data safety is on
+ * you.
+ *
+ * Another provided function is dataAs<Type>() which returns the current iterator position as a pointer to data of the
+ * requested type. This function does a basic check that the requested data type has the same size as the type of the
+ * iterated field.
+ *
+ * The non-const iterator also provides method copyData() which can copy the field data from another generic iterator.
+ * This can be used to copy fields of types which are not known at compile time.
+ */
+typedef ::cras::impl::GenericCloudIterator<> GenericCloudIter;
+
+//! \copydoc ::cras::GenericCloudIter
+typedef ::cras::impl::GenericCloudConstIterator<> GenericCloudConstIter;
+
 }  // namespace cras
 
 #endif  // DRACO_POINT_CLOUD_TRANSPORT__CLOUD_HPP_

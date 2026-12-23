@@ -41,10 +41,13 @@
 
 #include <format>
 #include <string>
+#include <type_traits>
 
+#include <point_cloud_interfaces/point_cloud2_layout.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <sensor_msgs/point_field_conversion.hpp>
 #include <sensor_msgs/msg/point_field.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
-#include <sensor_msgs/point_cloud2_iterator.hpp>
 
 namespace cras
 {
@@ -180,6 +183,111 @@ public:
 };
 
 }  // namespace impl
+
+template<typename PointT>
+void createFilteredCloud(
+  const sensor_msgs::msg::PointCloud2 & in_cloud, sensor_msgs::msg::PointCloud2 & out_cloud,
+  const bool keep_organized, const cras::CloudFilter<PointT> & filter, const PointT invalid_value)
+{
+  validatePointCloud2(in_cloud);
+
+  if (!out_cloud.data.empty()) {
+    throw std::runtime_error("Output cloud is not empty");
+  }
+
+  // There is a bug in PointCloud2ConstIterator - it doesn't handle row-padded clouds.
+  // TODO(peci1): remove this check when PointCloud2ConstIterator is fixed.
+  if (static_cast<uint64_t>(in_cloud.width) * in_cloud.point_step != in_cloud.row_step) {
+    throw std::runtime_error("Row-padded clouds are not yet supported");
+  }
+
+  for (const char * name : {"x", "y", "z"}) {
+    if (!hasField(in_cloud, name)) {
+      throw std::runtime_error(
+        "Cannot filter points from a point cloud without x, y, and z fields.");
+    }
+    const auto & field = getField(in_cloud, name);
+    const auto expected_field_type = sensor_msgs::typeAsPointFieldType<PointT>::value;
+    // we assume x, y, z are PointT channels, so verify that.
+    if (field.datatype != expected_field_type) {
+      throw std::runtime_error(
+        std::string("Field ") + name +
+        " has wrong PointField type " + std::to_string(field.datatype) + " (should be " +
+        std::to_string(expected_field_type) + "). Cannot use it for filtering.");
+    }
+    if (static_cast<uint64_t>(field.offset) + sizeOfPointField(field) > in_cloud.point_step) {
+      throw std::runtime_error(
+        std::string("Field ") + name +
+        " does not fit inside the point step. Cannot use it for filtering.");
+    }
+  }
+
+  const auto inputIsOrganized = in_cloud.height > 1;
+  const auto outIsOrganized = keep_organized && inputIsOrganized;
+
+  point_cloud_interfaces::copyCloudMetadata(out_cloud, in_cloud);
+  out_cloud.height = outIsOrganized ? in_cloud.height : 1;
+  out_cloud.width = outIsOrganized ? in_cloud.width : 0;
+  try {
+    out_cloud.data.reserve(in_cloud.data.size());
+  } catch (const std::exception & e) {
+    throw std::runtime_error(
+      std::string("Failed to reserve memory for output cloud: ") + e.what());
+  }
+
+  sensor_msgs::PointCloud2ConstIterator<PointT> x_it(in_cloud, "x");
+  sensor_msgs::PointCloud2ConstIterator<PointT> y_it(in_cloud, "y");
+  sensor_msgs::PointCloud2ConstIterator<PointT> z_it(in_cloud, "z");
+  const auto numPoints = static_cast<uint64_t>(in_cloud.width) * in_cloud.height;
+
+  if (!outIsOrganized) {
+    for (size_t i = 0; i < numPoints; ++i, ++x_it, ++y_it, ++z_it) {
+      if (filter(x_it, y_it, z_it, i)) {
+        const size_t from =
+          (i / in_cloud.width) * in_cloud.row_step + (i % in_cloud.width) * in_cloud.point_step;
+        const size_t to = from + in_cloud.point_step;
+        try {
+          out_cloud.data.insert(
+            out_cloud.data.end(), in_cloud.data.begin() + from, in_cloud.data.begin() + to);
+        } catch (const std::exception & e) {
+          throw std::runtime_error(
+            std::string("Failed to insert data into output cloud: ") + e.what());
+        }
+        out_cloud.width++;
+      }
+    }
+    out_cloud.row_step = out_cloud.width * out_cloud.point_step;
+  } else {
+    try {
+      out_cloud.data.insert(out_cloud.data.end(), in_cloud.data.begin(), in_cloud.data.end());
+    } catch (const std::exception & e) {
+      throw std::runtime_error(
+        std::string("Failed to reserve memory for output cloud: ") + e.what());
+    }
+    sensor_msgs::PointCloud2Iterator<PointT> x_out_it(out_cloud, "x");
+    sensor_msgs::PointCloud2Iterator<PointT> y_out_it(out_cloud, "y");
+    sensor_msgs::PointCloud2Iterator<PointT> z_out_it(out_cloud, "z");
+    for (size_t i = 0; i < numPoints;
+      ++i, ++x_it, ++y_it, ++z_it, ++x_out_it, ++y_out_it, ++z_out_it)
+    {
+      if (!filter(x_it, y_it, z_it, i)) {
+        *x_out_it = *y_out_it = *z_out_it = invalid_value;
+        out_cloud.is_dense = false;
+      }
+    }
+  }
+}
+
+template<typename PointT>
+sensor_msgs::msg::PointCloud2 createFilteredCloud(
+  const sensor_msgs::msg::PointCloud2 & in_cloud, bool keep_organized,
+  const CloudFilter<PointT> & filter, PointT invalid_value)
+{
+  sensor_msgs::msg::PointCloud2 out_cloud;
+  createFilteredCloud(in_cloud, out_cloud, keep_organized, filter, invalid_value);
+  return out_cloud;
+}
+
 }  // namespace cras
 
 #endif  // DRACO_POINT_CLOUD_TRANSPORT__CLOUD__IMPL__CLOUD_HPP_

@@ -80,6 +80,14 @@ size_t sizeOfPointField(const ::sensor_msgs::msg::PointField & field)
   return sizeOfPointField(field.datatype);
 }
 
+void validatePointCloud2(const sensor_msgs::msg::PointCloud2 & cloud)
+{
+  const auto res = point_cloud_interfaces::validatePointCloud2(cloud);
+  if (!res) {
+    throw std::runtime_error(res.error());
+  }
+}
+
 size_t sizeOfPointField(const int datatype)
 {
   const auto maybe_size = point_cloud_interfaces::sizeOfPointFieldType(datatype);

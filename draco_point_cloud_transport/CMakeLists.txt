@@ -102,6 +102,15 @@ if(BUILD_TESTING)
   else()
     target_link_libraries(test_draco_bounds draco::draco)
   endif()
+
+  ament_add_gtest(test_pointcloud2_filter test/test_pointcloud2_filter.cpp TIMEOUT 300)
+  target_link_libraries(test_pointcloud2_filter
+    ament_cmake_ros_core::ament_ros_cxx_standard
+    point_cloud_interfaces::point_cloud2_layout
+    rcpputils::rcpputils
+    sensor_msgs::sensor_msgs
+    ${PROJECT_NAME}
+  )
 endif()
 
 ament_export_include_directories(include)

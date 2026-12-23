@@ -58,6 +58,7 @@ namespace draco_point_cloud_transport
 {
 
 using enum draco::GeometryAttribute::Type;
+using sensor_msgs::msg::PointField;
 
 // Field names that carry packed RGB(A) color and therefore need the color tweak.
 static const std::unordered_set<std::string> kColorFieldNames{"rgb", "rgba"};
@@ -569,6 +570,16 @@ tl::expected<std::unique_ptr<draco::PointCloud>, std::string> DracoPublisher::co
   return std::move(pc);  // std::move() has to be here for GCC 7
 }
 
+static cras::CloudFilter<float> IsFiniteFloat =
+  [](const auto x_it, const auto y_it, const auto z_it, const auto) {
+    return std::isfinite(*x_it) && std::isfinite(*y_it) && std::isfinite(*z_it);
+  };
+
+static cras::CloudFilter<double> IsFiniteDouble =
+  [](const auto x_it, const auto y_it, const auto z_it, const auto) {
+    return std::isfinite(*x_it) && std::isfinite(*y_it) && std::isfinite(*z_it);
+  };
+
 DracoPublisher::TypedEncodeResult DracoPublisher::encodeTyped(
   const sensor_msgs::msg::PointCloud2 & raw) const
 {
@@ -617,26 +628,31 @@ DracoPublisher::TypedEncodeResult DracoPublisher::encodeTyped(
   // Remove invalid points if the cloud contains them - draco cannot cope with them
   sensor_msgs::msg::PointCloud2::SharedPtr rawCleaned;
   if (!rawPackedInput.is_dense) {
+    std::unordered_set<uint8_t> field_types;
     for (const char * name : {"x", "y", "z"}) {
       if (!cras::hasField(rawPackedInput, name)) {
         return tl::make_unexpected(
           "Cannot remove invalid points from a point cloud without x, y, and z fields.");
       }
       const auto & field = cras::getField(rawPackedInput, name);
-      // CREATE_FILTERED_CLOUD assumes x, y, z are FLOAT32 channels, so verify that.
-      if (field.datatype != sensor_msgs::msg::PointField::FLOAT32 ||
-        static_cast<uint64_t>(field.offset) + 4 > rawPackedInput.point_step)
-      {
-        return tl::make_unexpected(
-          std::string("Field ") + name +
-          " is not a FLOAT32 field inside the point step. Cannot use it for invalid "
-          "points removal.");
-      }
+      field_types.insert(field.datatype);
     }
+    if (field_types.size() != 1) {
+      return tl::make_unexpected("Field x, y, and z must have the same datatype");
+    }
+
     rawCleaned = std::make_shared<sensor_msgs::msg::PointCloud2>();
-    CREATE_FILTERED_CLOUD(
-      rawPackedInput, *rawCleaned, false, std::isfinite(*x_it) && std::isfinite(
-        *y_it) && std::isfinite(*z_it))
+    const auto field_type = *field_types.begin();
+    switch (field_type) {
+      case PointField::FLOAT32:
+        cras::createFilteredCloud(rawPackedInput, *rawCleaned, false, IsFiniteFloat);
+        break;
+      case PointField::FLOAT64:
+        cras::createFilteredCloud(rawPackedInput, *rawCleaned, false, IsFiniteDouble);
+        break;
+      default:
+        return tl::make_unexpected("Fields x, y, and z must be FLOAT32 or FLOAT64");
+    }
 
     layout = point_cloud_interfaces::validatePointCloud2(*rawCleaned);
     if (!layout) {
