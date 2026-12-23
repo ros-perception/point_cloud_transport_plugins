@@ -42,6 +42,11 @@
 namespace zlib_point_cloud_transport
 {
 
+/**
+ * \brief image_transport subscriber that decodes CompressedPointCloud2 messages using ZLib.
+ * \note Point cloud layout and decompressed size are checked, but fields are not interpreted.
+ * \note Compressed data following the first Zlib stream is ignored.
+ */
 class ZlibSubscriber
   : public point_cloud_transport::SimpleSubscriberPlugin<
     point_cloud_interfaces::msg::CompressedPointCloud2>

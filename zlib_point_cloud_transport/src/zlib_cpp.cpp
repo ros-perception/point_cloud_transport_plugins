@@ -30,7 +30,11 @@
  */
 #include "zlib_cpp.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <exception>
+#include <limits>
 #include <utility>
 
 namespace zlib
@@ -165,6 +169,78 @@ std::list<std::shared_ptr<DataBlock>> Decomp::Process(
     out_data_list.push_back(std::move(out_data));
   } while (zs_.avail_out == 0);
   return out_data_list;
+}
+
+bool Decomp::Process(
+  const uint8_t * buffer, const std::size_t size, const uint64_t max_output_size,
+  std::vector<uint8_t> & output, std::string & error)
+{
+  output.clear();
+  error.clear();
+  if (!init_ok_) {
+    error = "Zlib: decompressor failed to initialize.";
+    return false;
+  }
+  if (buffer == nullptr && size != 0) {
+    error = "Zlib: compressed data is null.";
+    return false;
+  }
+
+  const int reset_result = inflateReset2(&zs_, WINDOW_BITS + 32);
+  if (reset_result != Z_OK) {
+    error = zs_.msg != nullptr ? zs_.msg : zError(reset_result);
+    return false;
+  }
+
+  constexpr std::size_t kOutputChunkSize = 16 * 1024;
+  std::array<uint8_t, kOutputChunkSize> out_buffer{};
+  std::size_t input_offset = 0;
+  while (true) {
+    if (zs_.avail_in == 0 && input_offset < size) {
+      const std::size_t input_chunk = std::min<std::size_t>(
+        size - input_offset, std::numeric_limits<uInt>::max());
+      zs_.next_in = const_cast<uint8_t *>(buffer + input_offset);
+      zs_.avail_in = static_cast<uInt>(input_chunk);
+      input_offset += input_chunk;
+    }
+
+    const uInt available_input = zs_.avail_in;
+    zs_.next_out = out_buffer.data();
+    zs_.avail_out = static_cast<uInt>(kOutputChunkSize);
+    const int result = inflate(&zs_, Z_NO_FLUSH);
+    const std::size_t produced = kOutputChunkSize - zs_.avail_out;
+    const uint64_t current_size = output.size();
+    if (current_size > max_output_size ||
+      static_cast<uint64_t>(produced) > max_output_size - current_size)
+    {
+      error = "Zlib: decompressed size exceeds the configured output limit.";
+      return false;
+    }
+
+    try {
+      output.insert(output.end(), out_buffer.data(), out_buffer.data() + produced);
+    } catch (const std::exception & e) {
+      error = std::string("Zlib: failed to allocate decompressed data: ") + e.what();
+      return false;
+    }
+
+    if (result == Z_STREAM_END) {
+      // Even if the stream was not totally consumed, succeed. Thus accept garbage after stream.
+      return true;
+    }
+    if (result != Z_OK) {
+      error = zs_.msg != nullptr ? zs_.msg : zError(result);
+      return false;
+    }
+    if (produced == 0 && zs_.avail_in == available_input) {
+      error = "Zlib: decompressor made no progress.";
+      return false;
+    }
+    if (zs_.avail_in == 0 && input_offset == size && zs_.avail_out != 0) {
+      error = "Zlib: compressed data is truncated.";
+      return false;
+    }
+  }
 }
 
 }  // namespace zlib

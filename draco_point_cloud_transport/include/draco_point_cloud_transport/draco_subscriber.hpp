@@ -44,6 +44,12 @@
 namespace draco_point_cloud_transport
 {
 
+/**
+ * \brief image_transport subscriber that decodes CompressedPointCloud2 messages using Draco.
+ * \note The metadata of the pointcloud (width, row step etc.) are checked for consistency.
+ * \note If the compressed pointcloud buffer is longer than it should be according to the
+ *       internal stream metadata, it is still accepted.
+ */
 class DracoSubscriber
   : public point_cloud_transport::SimpleSubscriberPlugin<
     point_cloud_interfaces::msg::CompressedPointCloud2>

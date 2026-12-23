@@ -32,17 +32,43 @@
 #include <zstd.h>
 
 #include <cstdint>
+#include <exception>
 #include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
+#include <point_cloud_interfaces/point_cloud2_layout.hpp>
+
 #include <zstd_point_cloud_transport/zstd_subscriber.hpp>
 
 namespace zstd_point_cloud_transport
 {
+namespace
+{
+
+// A 128 KiB RLE block costs a 3-byte header and one data byte, giving a theoretical
+// 32768:1 expansion ratio. Allow about 3x headroom over that bound.
+constexpr uint64_t kMaxDecompressionRatio = 100000;
+
+bool exceedsExpansionRatio(uint64_t const decompressed_size, const uint64_t compressed_size)
+{
+  if (decompressed_size == 0) {
+    return false;
+  }
+  if (compressed_size == 0) {
+    return true;
+  }
+  // Equivalent to decompressed_size > compressed_size * kMaxDecompressionRatio, without
+  // overflowing the multiplication.
+  return (decompressed_size - 1) / compressed_size >= kMaxDecompressionRatio;
+}
+
+}  // namespace
+
 void ZstdSubscriber::declareParameters()
 {
 }
@@ -55,8 +81,25 @@ std::string ZstdSubscriber::getDataType() const
 ZstdSubscriber::DecodeResult ZstdSubscriber::decodeTyped(
   const point_cloud_interfaces::msg::CompressedPointCloud2 & msg) const
 {
+  // Compressed messages cannot have empty compressed data.
   if (msg.compressed_data.empty()) {
     return tl::make_unexpected("Received compressed Zstd message with zero length.");
+  }
+
+  if (!this->zstd_context_) {
+    return tl::make_unexpected("Zstd decompressor failed to initialize.");
+  }
+
+  const auto layout = point_cloud_interfaces::validatePointCloud2Layout(
+    msg.width, msg.height, msg.point_step, msg.row_step, std::nullopt);
+  if (!layout) {
+    return tl::make_unexpected("Zstd: invalid point cloud layout: " + layout.error());
+  }
+
+  // Protect against decompression bombs.
+  const auto compressed_size = static_cast<uint64_t>(msg.compressed_data.size());
+  if (exceedsExpansionRatio(layout->declared_bytes, compressed_size)) {
+    return tl::make_unexpected("Zstd: decompressed size exceeds the expansion ratio limit.");
   }
 
   const uint64_t est_decomp_size = ZSTD_getFrameContentSize(
@@ -70,31 +113,43 @@ ZstdSubscriber::DecodeResult ZstdSubscriber::decodeTyped(
       "Zstd: decompressed size is unknown; streaming frames are not supported.");
   }
 
-  auto result = std::make_shared<sensor_msgs::msg::PointCloud2>();
-  result->data.resize(est_decomp_size);
-
-  const size_t decomp_size = ZSTD_decompressDCtx(
-    this->zstd_context_.get(),
-    result->data.data(),
-    est_decomp_size,
-    msg.compressed_data.data(),
-    msg.compressed_data.size());
-
-  if (ZSTD_isError(decomp_size)) {
+  // Cap the decompressed size at the declared point cloud size.
+  if (est_decomp_size > layout->declared_bytes) {
     return tl::make_unexpected(
-      std::string("Zstd decompression failed: ") + ZSTD_getErrorName(decomp_size));
+      "Zstd: decompressed size exceeds the declared point cloud size.");
   }
 
-  result->data.resize(decomp_size);
+  const auto result = std::make_shared<sensor_msgs::msg::PointCloud2>();
+  try {
+    result->data.resize(static_cast<size_t>(est_decomp_size));
 
-  result->width = msg.width;
-  result->height = msg.height;
-  result->row_step = msg.row_step;
-  result->point_step = msg.point_step;
-  result->is_bigendian = msg.is_bigendian;
-  result->is_dense = msg.is_dense;
-  result->header = msg.header;
-  result->fields = msg.fields;
+    const size_t decomp_size = ZSTD_decompressDCtx(
+      this->zstd_context_.get(),
+      result->data.data(),
+      static_cast<size_t>(est_decomp_size),
+      msg.compressed_data.data(),
+      msg.compressed_data.size());
+
+    if (ZSTD_isError(decomp_size)) {
+      return tl::make_unexpected(
+        std::string("Zstd decompression failed: ") + ZSTD_getErrorName(decomp_size));
+    }
+
+    const auto decompressed_layout = point_cloud_interfaces::validatePointCloud2Layout(
+      msg.width, msg.height, msg.point_step, msg.row_step, decomp_size);
+    if (!decompressed_layout) {
+      return tl::make_unexpected(
+        "Zstd: invalid decompressed data layout: " + decompressed_layout.error());
+    }
+
+    point_cloud_interfaces::copyCloudMetadata(*result, msg);
+    result->data.resize(decomp_size);
+
+    return result;
+  } catch (const std::exception & e) {
+    return tl::make_unexpected(
+      std::string("Zstd: failed to allocate the point cloud: ") + e.what());
+  }
 
   return result;
 }

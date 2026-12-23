@@ -45,7 +45,13 @@
 
 namespace zlib_point_cloud_transport
 {
-
+/**
+ * \brief image_transport publisher that encodes PointCloud2 messages into CompressedPointCloud2
+ *        messages using ZLib.
+ * \note The metadata of the pointcloud (width, row step etc.) are not checked for consistency.
+ * \note If the raw pointcloud buffer is longer than it should be according to the metadata, it
+ *       is still accepted.
+ */
 class ZlibPublisher
   : public point_cloud_transport::SimplePublisherPlugin<
     point_cloud_interfaces::msg::CompressedPointCloud2>

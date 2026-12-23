@@ -2,11 +2,13 @@
   <name>point_cloud_interfaces</name>
   <version>7.0.0</version>
   <description>
-    msg definitions for use with point_cloud_transport plugins.
+    Message definitions and PointCloud2 metadata validation helpers for use with
+    point_cloud_transport plugins.
   </description>
   <author>Jakub Paplham</author>
+  <author>Martin Pecka</author>
   <maintainer email="peckama2@fel.cvut.cz">Martin Pecka</maintainer>
-  <license>BSD</license>
+  <license>BSD-3-Clause</license>
 
   <url type="repository">https://github.com/ctu-vras/draco_point_cloud_transport</url>
   <url type="website">https://wiki.ros.org/draco_point_cloud_transport</url>
@@ -19,13 +21,17 @@
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
 
+  <build_depend>rcpputils</build_depend>
+
   <exec_depend>builtin_interfaces</exec_depend>
   <exec_depend>rosidl_default_runtime</exec_depend>
 
   <member_of_group>rosidl_interface_packages</member_of_group>
 
+  <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
+  <test_depend>rcpputils</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

@@ -32,9 +32,12 @@
 #include <zstd.h>
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <point_cloud_interfaces/point_cloud2_layout.hpp>
 
 #include <zstd_point_cloud_transport/zstd_publisher.hpp>
 
@@ -89,8 +92,16 @@ ZstdPublisher::TypedEncodeResult ZstdPublisher::encodeTyped(
 {
   const size_t est_compress_size = ZSTD_compressBound(raw.data.size());
 
+  if (est_compress_size > point_cloud_interfaces::kDefaultMaxPointCloud2DataSize) {
+    return tl::make_unexpected("Compressed message size exceeds maximum allowed size");
+  }
+
   point_cloud_interfaces::msg::CompressedPointCloud2 compressed;
-  compressed.compressed_data.resize(est_compress_size);
+  try {
+    compressed.compressed_data.resize(est_compress_size);
+  } catch (const std::exception & e) {
+    return tl::make_unexpected(std::string("failed to allocate the point cloud: ") + e.what());
+  }
 
   const size_t compress_size = ZSTD_compressCCtx(
     this->zstd_context_.get(),
@@ -105,16 +116,17 @@ ZstdPublisher::TypedEncodeResult ZstdPublisher::encodeTyped(
       std::string("Zstd compression failed: ") + ZSTD_getErrorName(compress_size));
   }
 
-  compressed.compressed_data.resize(compress_size);
+  if (compress_size > point_cloud_interfaces::kDefaultMaxPointCloud2DataSize) {
+    return tl::make_unexpected("Compressed message size exceeds maximum allowed size");
+  }
 
-  compressed.width = raw.width;
-  compressed.height = raw.height;
-  compressed.row_step = raw.row_step;
-  compressed.point_step = raw.point_step;
-  compressed.is_bigendian = raw.is_bigendian;
-  compressed.is_dense = raw.is_dense;
-  compressed.header = raw.header;
-  compressed.fields = raw.fields;
+  try {
+    compressed.compressed_data.resize(compress_size);
+  } catch (const std::exception & e) {
+    return tl::make_unexpected(std::string("failed to allocate the point cloud: ") + e.what());
+  }
+
+  point_cloud_interfaces::copyCloudMetadata(compressed, raw);
   compressed.format = getTransportName();
 
   return compressed;

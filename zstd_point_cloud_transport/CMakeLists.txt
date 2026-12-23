@@ -30,6 +30,7 @@ add_library(${PROJECT_NAME}
 target_link_libraries(${PROJECT_NAME} PRIVATE
   ament_cmake_ros_core::ament_ros_cxx_standard
   pluginlib::pluginlib
+  point_cloud_interfaces::point_cloud2_layout
   ${point_cloud_interfaces_TARGETS}
   point_cloud_transport::point_cloud_transport
   rclcpp::rclcpp
@@ -68,6 +69,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_zstd_roundtrip
     ament_cmake_ros_core::ament_ros_cxx_standard
     pluginlib::pluginlib
+    point_cloud_interfaces::point_cloud2_layout
     ${point_cloud_interfaces_TARGETS}
     point_cloud_transport::point_cloud_transport
     rclcpp::rclcpp

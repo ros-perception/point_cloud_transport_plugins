@@ -82,8 +82,35 @@ install(
 pluginlib_export_plugin_description_file(point_cloud_transport draco_plugins.xml)
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()
+
+  ament_add_gtest(test_draco_bounds test/test_draco_bounds.cpp TIMEOUT 300)
+  target_include_directories(test_draco_bounds PRIVATE include ${DRACO_INCLUDE_DIR})
+  target_link_libraries(test_draco_bounds
+    ament_cmake_ros_core::ament_ros_cxx_standard
+    point_cloud_interfaces::point_cloud2_layout
+    point_cloud_interfaces::point_cloud_interfaces
+    point_cloud_transport::point_cloud_transport
+    rclcpp::rclcpp
+    sensor_msgs::sensor_msgs
+    ${PROJECT_NAME}
+  )
+  if(DEFINED DRACO_LIBRARIES)
+    target_link_libraries(test_draco_bounds ${DRACO_LIBRARIES})
+  else()
+    target_link_libraries(test_draco_bounds draco::draco)
+  endif()
+
+  ament_add_gtest(test_pointcloud2_filter test/test_pointcloud2_filter.cpp TIMEOUT 300)
+  target_link_libraries(test_pointcloud2_filter
+    ament_cmake_ros_core::ament_ros_cxx_standard
+    point_cloud_interfaces::point_cloud2_layout
+    rcpputils::rcpputils
+    sensor_msgs::sensor_msgs
+    ${PROJECT_NAME}
+  )
 endif()
 
 ament_export_include_directories(include)

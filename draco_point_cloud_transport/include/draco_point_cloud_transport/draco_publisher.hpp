@@ -42,11 +42,19 @@
 
 #include <point_cloud_transport/simple_publisher_plugin.hpp>
 
+#include <point_cloud_interfaces/point_cloud2_layout.hpp>
 #include <point_cloud_interfaces/msg/compressed_point_cloud2.hpp>
 
 namespace draco_point_cloud_transport
 {
 
+/**
+ * \brief image_transport publisher that encodes PointCloud2 messages into CompressedPointCloud2
+ *        messages using Draco.
+ * \note The metadata of the pointcloud (width, row step etc.) are checked for consistency.
+ * \note If the raw pointcloud buffer is longer than it should be according to the metadata, it
+ *       is still accepted.
+ */
 class DracoPublisher
   : public point_cloud_transport::SimplePublisherPlugin<
     point_cloud_interfaces::msg::CompressedPointCloud2>
@@ -69,6 +77,10 @@ private:
   tl::expected<std::unique_ptr<draco::PointCloud>, std::string> convertPC2toDraco(
     const sensor_msgs::msg::PointCloud2 & PC2, const std::string & topic, bool deduplicate,
     bool expert_encoding) const;
+
+  tl::expected<std::unique_ptr<draco::PointCloud>, std::string> convertPC2toDraco(
+    const sensor_msgs::msg::PointCloud2 & PC2, const std::string & topic, bool deduplicate,
+    bool expert_encoding, const point_cloud_interfaces::PointCloud2Layout & layout) const;
 
   class DracoPublisherConfig
   {

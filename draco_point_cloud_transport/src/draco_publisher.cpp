@@ -36,6 +36,10 @@
 #include <draco/point_cloud/point_cloud_builder.h>
 
 #include <format>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -43,6 +47,7 @@
 #include <utility>
 #include <vector>
 
+#include <point_cloud_interfaces/point_cloud2_layout.hpp>
 #include <point_cloud_interfaces/msg/compressed_point_cloud2.hpp>
 #include <rcpputils/tl_expected/expected.hpp>
 
@@ -53,6 +58,7 @@ namespace draco_point_cloud_transport
 {
 
 using enum draco::GeometryAttribute::Type;
+using sensor_msgs::msg::PointField;
 
 // Field names that carry packed RGB(A) color and therefore need the color tweak.
 static const std::unordered_set<std::string> kColorFieldNames{"rgb", "rgba"};
@@ -341,10 +347,52 @@ tl::expected<std::unique_ptr<draco::PointCloud>, std::string> DracoPublisher::co
   const sensor_msgs::msg::PointCloud2 & PC2, const std::string & topic, bool deduplicate,
   bool expert_encoding) const
 {
+  const auto maybe_layout = point_cloud_interfaces::validatePointCloud2(PC2);
+  if (!maybe_layout) {
+    return tl::make_unexpected(maybe_layout.error());
+  }
+  return convertPC2toDraco(PC2, topic, deduplicate, expert_encoding, *maybe_layout);
+}
+
+tl::expected<draco::DataType, std::string>
+pointFieldTypeToDracoType(const sensor_msgs::msg::PointField::_datatype_type datatype)
+{
+  switch (datatype) {
+    case sensor_msgs::msg::PointField::BOOL:
+      return draco::DT_BOOL;
+    case sensor_msgs::msg::PointField::INT8:
+      return draco::DT_INT8;
+    case sensor_msgs::msg::PointField::UINT8:
+      return draco::DT_UINT8;
+    case sensor_msgs::msg::PointField::INT16:
+      return draco::DT_INT16;
+    case sensor_msgs::msg::PointField::UINT16:
+      return draco::DT_UINT16;
+    case sensor_msgs::msg::PointField::INT32:
+      return draco::DT_INT32;
+    case sensor_msgs::msg::PointField::UINT32:
+      return draco::DT_UINT32;
+    case sensor_msgs::msg::PointField::FLOAT32:
+      return draco::DT_FLOAT32;
+    case sensor_msgs::msg::PointField::INT64:
+      return draco::DT_INT64;
+    case sensor_msgs::msg::PointField::UINT64:
+      return draco::DT_UINT64;
+    case sensor_msgs::msg::PointField::FLOAT64:
+      return draco::DT_FLOAT64;
+    default:
+      return tl::make_unexpected("Invalid data type in PointCloud2 to Draco conversion");
+  }
+}
+
+tl::expected<std::unique_ptr<draco::PointCloud>, std::string> DracoPublisher::convertPC2toDraco(
+  const sensor_msgs::msg::PointCloud2 & PC2, const std::string & topic, bool deduplicate,
+  bool expert_encoding, const point_cloud_interfaces::PointCloud2Layout & layout) const
+{
   // object for conversion into Draco Point Cloud format
   draco::PointCloudBuilder builder;
-  // number of points in point cloud
-  uint64_t number_of_points = PC2.height * PC2.width;
+  // number of points in point cloud, computed in a wide enough type
+  const uint64_t number_of_points = layout.declared_points;
   // initialize builder object, requires prior knowledge of point cloud size for buffer allocation
   builder.Start(static_cast<unsigned int>(number_of_points));
   // vector to hold IDs of attributes for builder object
@@ -409,31 +457,69 @@ tl::expected<std::unique_ptr<draco::PointCloud>, std::string> DracoPublisher::co
       }
     }
 
-    // attribute data type switch
-    switch (field.datatype) {
-      case sensor_msgs::msg::PointField::INT8: attribute_data_type = draco::DT_INT8;
-        break;
-      case sensor_msgs::msg::PointField::UINT8: attribute_data_type = draco::DT_UINT8;
-        break;
-      case sensor_msgs::msg::PointField::INT16: attribute_data_type = draco::DT_INT16;
-        break;
-      case sensor_msgs::msg::PointField::UINT16: attribute_data_type = draco::DT_UINT16;
-        break;
-      case sensor_msgs::msg::PointField::INT32: attribute_data_type = draco::DT_INT32;
-        rgba_tweak_64bit = false;
-        break;
-      case sensor_msgs::msg::PointField::UINT32: attribute_data_type = draco::DT_UINT32;
-        rgba_tweak_64bit = false;
-        break;
-      case sensor_msgs::msg::PointField::FLOAT32: attribute_data_type = draco::DT_FLOAT32;
-        rgba_tweak_64bit = false;
-        break;
-      case sensor_msgs::msg::PointField::FLOAT64: attribute_data_type = draco::DT_FLOAT64;
-        rgba_tweak_64bit = true;
-        break;
-      default: return tl::make_unexpected("Invalid data type in PointCloud2 to Draco conversion");
+    const auto maybe_attribute_data_type = pointFieldTypeToDracoType(field.datatype);
+    if (!maybe_attribute_data_type) {
+      return tl::make_unexpected(maybe_attribute_data_type.error());
     }
-    // attribute data type switch end
+    attribute_data_type = *maybe_attribute_data_type;
+
+    const auto maybe_field_size = point_cloud_interfaces::sizeOfPointFieldType(field.datatype);
+    if (!maybe_field_size) {
+      return tl::make_unexpected(maybe_field_size.error());
+    }
+
+    const auto field_size = *maybe_field_size;
+
+    rgba_tweak_64bit = field_size == 8;
+
+    // The color tweak stores 4 bytes per color (8 with the 64-bit tweak), so a color field
+    // narrower per component than that cannot carry the tweaked attribute. Encode such a
+    // field as a regular attribute instead of rejecting the whole cloud.
+    if (rgba_tweak && field_size < static_cast<uint64_t>(rgba_tweak_64bit ? 8 : 4)) {
+      rgba_tweak = false;
+    }
+
+    // number of components of the Draco attribute. Draco stores it in a signed 8-bit field,
+    // so a larger count would be silently truncated to a much smaller attribute.
+    const uint64_t num_components = rgba_tweak ? 4 * static_cast<uint64_t>(field.count) :
+      static_cast<uint64_t>(field.count);
+
+    if (num_components == 0 || num_components > 127) {
+      return tl::make_unexpected(
+        "Field " + field.name + " has an invalid number of components for a Draco attribute.");
+    }
+
+    // number of bytes the attribute occupies in a point, and also the number of bytes that
+    // SetAttributeValuesForAllPoints() reads from every point
+    const uint64_t attribute_size = rgba_tweak ?
+      num_components * static_cast<uint64_t>(rgba_tweak_64bit ? 2 : 1) :
+      num_components * static_cast<uint64_t>(field_size);
+
+    // An empty cloud carries no data, so the checks below are meaningless for it and the
+    // buffer may legitimately be shorter than a single point.
+    if (number_of_points > 0) {
+      const uint64_t point_step = PC2.point_step;
+      // the field has to be a part of every point, without overlapping the next one
+      if (attribute_size > point_step || field.offset > point_step - attribute_size) {
+        return tl::make_unexpected("Field " + field.name + " does not fit into the point step.");
+      }
+
+      const auto maybe_field_width = point_cloud_interfaces::sizeOfPointField(field);
+      if (!maybe_field_width) {
+        return tl::make_unexpected(maybe_field_width.error());
+      }
+      // the attribute has to fit into its field
+      if (attribute_size > *maybe_field_width) {
+        return tl::make_unexpected(
+          "Field " + field.name + " is too narrow for its Draco attribute.");
+      }
+
+      // and the attribute of the last point has to be a part of the delivered buffer
+      if ((number_of_points - 1) * point_step + field.offset + attribute_size > PC2.data.size()) {
+        return tl::make_unexpected(
+          "Field " + field.name + " does not fit into the point cloud data.");
+      }
+    }
 
     // add attribute to point cloud builder
     if (rgba_tweak) {
@@ -450,7 +536,10 @@ tl::expected<std::unique_ptr<draco::PointCloud>, std::string> DracoPublisher::co
       att_ids.push_back(builder.AddAttribute(attribute_type, field.count, attribute_data_type));
     }
     // Set attribute values for the last added attribute
-    if ((!att_ids.empty()) && (attribute_data_type != draco::DT_INVALID)) {
+    if (att_ids.empty() || att_ids.back() < 0 || attribute_data_type == draco::DT_INVALID) {
+      return tl::make_unexpected("Failed to add field " + field.name + " as a Draco attribute.");
+    }
+    if (number_of_points > 0) {
       builder.SetAttributeValuesForAllPoints(
         static_cast<int>(att_ids.back()), PC2.data.data() + field.offset, PC2.point_step);
     }
@@ -481,28 +570,107 @@ tl::expected<std::unique_ptr<draco::PointCloud>, std::string> DracoPublisher::co
   return std::move(pc);  // std::move() has to be here for GCC 7
 }
 
+static cras::CloudFilter<float> IsFiniteFloat =
+  [](const auto x_it, const auto y_it, const auto z_it, const auto) {
+    return std::isfinite(*x_it) && std::isfinite(*y_it) && std::isfinite(*z_it);
+  };
+
+static cras::CloudFilter<double> IsFiniteDouble =
+  [](const auto x_it, const auto y_it, const auto z_it, const auto) {
+    return std::isfinite(*x_it) && std::isfinite(*y_it) && std::isfinite(*z_it);
+  };
+
 DracoPublisher::TypedEncodeResult DracoPublisher::encodeTyped(
   const sensor_msgs::msg::PointCloud2 & raw) const
 {
-  // Remove invalid points if the cloud contains them - draco cannot cope with them
-  sensor_msgs::msg::PointCloud2::SharedPtr rawCleaned;
-  if (!raw.is_dense) {
-    rawCleaned = std::make_shared<sensor_msgs::msg::PointCloud2>();
-    CREATE_FILTERED_CLOUD(
-      raw, *rawCleaned, false, std::isfinite(*x_it) && std::isfinite(
-        *y_it) && std::isfinite(*z_it))
+  // The metadata has to describe a layout that the delivered data actually covers.
+  auto layout = point_cloud_interfaces::validatePointCloud2(raw);
+  if (!layout) {
+    return tl::make_unexpected(layout.error());
   }
 
-  const sensor_msgs::msg::PointCloud2 & rawDense = raw.is_dense ? raw : *rawCleaned;
+  const auto draco_max_index = std::numeric_limits<draco::PointIndex::ValueType>::max();
+  static_assert(draco_max_index <= std::numeric_limits<uint64_t>::max());
+
+  // number of points must be representable by the Draco point cloud
+  if (static_cast<uint64_t>(raw.width) * raw.height > static_cast<uint64_t>(draco_max_index)) {
+    return tl::make_unexpected("Point cloud has too many points to be encoded by Draco.");
+  }
+
+  // Both the conversion and the invalid-point filter read points with point_step as their
+  // stride. Repack padded rows before filtering so the filter cannot mistake padding for points.
+  sensor_msgs::msg::PointCloud2 rawPacked;
+  const sensor_msgs::msg::PointCloud2 * rawInput = &raw;
+  if (static_cast<uint64_t>(raw.row_step) > layout->unpadded_row_step) {
+    try {
+      copyCloudMetadata(rawPacked, raw);
+      rawPacked.data.resize(layout->unpadded_bytes);
+      const auto row_bytes = static_cast<size_t>(layout->unpadded_row_step);
+      if (row_bytes > 0) {
+        for (uint32_t row = 0; row < raw.height; ++row) {
+          memcpy(
+            rawPacked.data.data() + static_cast<size_t>(row) * row_bytes,
+            raw.data.data() + static_cast<size_t>(row) * raw.row_step, row_bytes);
+        }
+      }
+      rawPacked.row_step = static_cast<uint32_t>(row_bytes);
+    } catch (const std::exception & e) {
+      return tl::make_unexpected(std::string("Draco: could not repack point cloud: ") + e.what());
+    }
+    rawInput = &rawPacked;
+    layout = point_cloud_interfaces::validatePointCloud2(rawPacked);
+    if (!layout) {
+      return tl::make_unexpected(layout.error());
+    }
+  }
+  const sensor_msgs::msg::PointCloud2 & rawPackedInput = *rawInput;
+
+  // Remove invalid points if the cloud contains them - draco cannot cope with them
+  sensor_msgs::msg::PointCloud2::SharedPtr rawCleaned;
+  if (!rawPackedInput.is_dense) {
+    std::unordered_set<uint8_t> field_types;
+    for (const char * name : {"x", "y", "z"}) {
+      if (!cras::hasField(rawPackedInput, name)) {
+        return tl::make_unexpected(
+          "Cannot remove invalid points from a point cloud without x, y, and z fields.");
+      }
+      const auto & field = cras::getField(rawPackedInput, name);
+      field_types.insert(field.datatype);
+    }
+    if (field_types.size() != 1) {
+      return tl::make_unexpected("Field x, y, and z must have the same datatype");
+    }
+
+    rawCleaned = std::make_shared<sensor_msgs::msg::PointCloud2>();
+    const auto field_type = *field_types.begin();
+    switch (field_type) {
+      case PointField::FLOAT32:
+        cras::createFilteredCloud(rawPackedInput, *rawCleaned, false, IsFiniteFloat);
+        break;
+      case PointField::FLOAT64:
+        cras::createFilteredCloud(rawPackedInput, *rawCleaned, false, IsFiniteDouble);
+        break;
+      default:
+        return tl::make_unexpected("Fields x, y, and z must be FLOAT32 or FLOAT64");
+    }
+
+    layout = point_cloud_interfaces::validatePointCloud2(*rawCleaned);
+    if (!layout) {
+      return tl::make_unexpected(layout.error());
+    }
+  }
+
+  const sensor_msgs::msg::PointCloud2 * rawDense = rawPackedInput.is_dense ?
+    &rawPackedInput : rawCleaned.get();
 
   // Compressed message
   point_cloud_interfaces::msg::CompressedPointCloud2 compressed;
 
-  copyCloudMetadata(compressed, rawDense);
+  copyCloudMetadata(compressed, *rawDense);
 
   auto res = convertPC2toDraco(
-    rawDense, base_topic_, config_.deduplicate,
-    config_.expert_attribute_types);
+    *rawDense, base_topic_, config_.deduplicate,
+    config_.expert_attribute_types, *layout);
   if (!res) {
     return tl::make_unexpected(res.error());
   }
@@ -536,7 +704,7 @@ DracoPublisher::TypedEncodeResult DracoPublisher::encodeTyped(
         int att_id = 0;
         int attribute_quantization_bits;
 
-        for (const auto & field : rawDense.fields) {
+        for (const auto & field : rawDense->fields) {
           if (getParam(
               base_topic_ + "/attribute_mapping/quantization_bits/" + field.name,
               attribute_quantization_bits))

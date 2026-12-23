@@ -33,6 +33,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "zlib_cpp.hpp"
@@ -85,6 +86,54 @@ TEST(ZlibRoundTrip, PreservesDataAcrossSizes)
     const auto original = makeCloudBytes(n);
     const auto result = decompress(compress(original));
     EXPECT_EQ(result, original) << "round-trip failed for " << n << " bytes";
+  }
+}
+
+TEST(ZlibRoundTrip, BoundedDecompressionPreservesData)
+{
+  const auto original = makeCloudBytes(200000);
+  const auto compressed = compress(original);
+  zlib::Decomp decomp;
+  ASSERT_TRUE(decomp.IsSucc());
+  std::vector<uint8_t> result;
+  std::string error;
+  ASSERT_TRUE(
+    decomp.Process(
+      compressed.data(), compressed.size(), original.size(), result, error)) << error;
+  EXPECT_EQ(result, original);
+}
+
+TEST(ZlibRoundTrip, BoundedDecompressionRejectsExcessiveOutput)
+{
+  const std::vector<uint8_t> original(200000, 0);
+  const auto compressed = compress(original);
+  zlib::Decomp decomp;
+  ASSERT_TRUE(decomp.IsSucc());
+  std::vector<uint8_t> result;
+  std::string error;
+  EXPECT_FALSE(
+    decomp.Process(
+      compressed.data(), compressed.size(), original.size() - 1, result, error));
+  EXPECT_FALSE(error.empty());
+  EXPECT_LE(result.size(), original.size() - 1);
+}
+
+TEST(ZlibRoundTrip, BoundedDecompressionRejectsMalformedInput)
+{
+  auto truncated = compress(makeCloudBytes(4096));
+  truncated.pop_back();
+  const std::vector<std::vector<uint8_t>> inputs = {
+    {0x78, 0x00, 0x00},
+    truncated,
+  };
+  for (const auto & input : inputs) {
+    zlib::Decomp decomp;
+    ASSERT_TRUE(decomp.IsSucc());
+    std::vector<uint8_t> result;
+    std::string error;
+    EXPECT_FALSE(
+      decomp.Process(input.data(), input.size(), 100000, result, error));
+    EXPECT_FALSE(error.empty());
   }
 }
 

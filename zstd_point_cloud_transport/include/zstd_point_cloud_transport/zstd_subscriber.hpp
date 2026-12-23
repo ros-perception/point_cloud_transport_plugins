@@ -45,6 +45,11 @@
 namespace zstd_point_cloud_transport
 {
 
+/**
+ * \brief image_transport subscriber that decodes CompressedPointCloud2 messages using Zstd.
+ * \note Point cloud layout and decompressed size are checked, but fields are not interpreted.
+ * \note Frames without a declared decompressed size are rejected.
+ */
 class ZstdSubscriber
   : public point_cloud_transport::SimpleSubscriberPlugin<
     point_cloud_interfaces::msg::CompressedPointCloud2>
