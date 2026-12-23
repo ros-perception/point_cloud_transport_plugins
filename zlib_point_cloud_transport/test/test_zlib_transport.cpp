@@ -86,16 +86,10 @@ TEST_F(ZlibTransportTest, TransportIsLoadable)
   auto node = std::make_shared<rclcpp::Node>("zlib_loadable_test");
   point_cloud_transport::PointCloudTransport pct(*node);
 
-  bool found = false;
-  for (const auto & entry : pct.getLoadableTransports()) {
-    if (entry.first.find("zlib") != std::string::npos ||
-      entry.second.find("zlib") != std::string::npos)
-    {
-      found = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(found) << "zlib transport not found among loadable transports";
+  const auto transports = pct.getLoadableTransports();
+  const auto it = transports.find("point_cloud_transport/zlib");
+  ASSERT_NE(it, transports.end()) << "zlib transport not found among loadable transports";
+  EXPECT_EQ(it->second, "zlib");
 }
 
 // Full integration: a cloud published over the zlib transport must arrive,
@@ -108,12 +102,12 @@ TEST_F(ZlibTransportTest, PublishSubscribeRoundTrip)
 
   sensor_msgs::msg::PointCloud2::ConstSharedPtr received;
   auto sub = point_cloud_transport::create_subscription(
-    *node, "test_cloud",
+    *node, "zlib_transport_test_cloud",
     [&received](const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg) {received = msg;},
     "zlib", rclcpp::SystemDefaultsQoS());
 
   auto pub = point_cloud_transport::create_publisher(
-    *node, "test_cloud", rclcpp::SystemDefaultsQoS());
+    *node, "zlib_transport_test_cloud", rclcpp::SystemDefaultsQoS());
 
   rclcpp::executors::SingleThreadedExecutor exec;
 

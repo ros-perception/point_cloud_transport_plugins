@@ -86,16 +86,10 @@ TEST_F(ZstdTransportTest, TransportIsLoadable)
   auto node = std::make_shared<rclcpp::Node>("zstd_loadable_test");
   point_cloud_transport::PointCloudTransport pct(*node);
 
-  bool found = false;
-  for (const auto & entry : pct.getLoadableTransports()) {
-    if (entry.first.find("zstd") != std::string::npos ||
-      entry.second.find("zstd") != std::string::npos)
-    {
-      found = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(found) << "zstd transport not found among loadable transports";
+  const auto transports = pct.getLoadableTransports();
+  const auto it = transports.find("point_cloud_transport/zstd");
+  ASSERT_NE(it, transports.end()) << "zstd transport not found among loadable transports";
+  EXPECT_EQ(it->second, "zstd");
 }
 
 // Full integration: a cloud published over the zstd transport must arrive,
@@ -108,12 +102,12 @@ TEST_F(ZstdTransportTest, PublishSubscribeRoundTrip)
 
   sensor_msgs::msg::PointCloud2::ConstSharedPtr received;
   auto sub = point_cloud_transport::create_subscription(
-    *node, "test_cloud",
+    *node, "zstd_transport_test_cloud",
     [&received](const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg) {received = msg;},
     "zstd", rclcpp::SystemDefaultsQoS());
 
   auto pub = point_cloud_transport::create_publisher(
-    *node, "test_cloud", rclcpp::SystemDefaultsQoS());
+    *node, "zstd_transport_test_cloud", rclcpp::SystemDefaultsQoS());
 
   rclcpp::executors::SingleThreadedExecutor exec;
 

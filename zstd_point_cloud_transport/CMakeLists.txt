@@ -77,7 +77,8 @@ if(BUILD_TESTING)
 
   # Integration test: drives the full point_cloud_transport pub/sub path. The
   # zstd plugin is loaded at runtime via pluginlib, so it is NOT linked here.
-  ament_add_gtest(test_zstd_transport test/test_zstd_transport.cpp)
+  find_package(ament_cmake_ros REQUIRED)
+  ament_add_ros_isolated_gtest(test_zstd_transport test/test_zstd_transport.cpp)
   target_link_libraries(test_zstd_transport
     point_cloud_transport::point_cloud_transport
     rclcpp::rclcpp
