@@ -118,28 +118,30 @@ GenericCloudIteratorBase<T, TT, U, C, V>::GenericCloudIteratorBase(
   const std::string & fieldName)
 : sensor_msgs::impl::PointCloud2IteratorBase<T, TT, U, C, V>(cloudMsg, fieldName)
 {
-  this->fieldSize = sizeOfPointField(getField(cloudMsg, fieldName));
+  const auto & field = getField(cloudMsg, fieldName);
+  this->fieldSize = sizeOfPointField(field);
+  this->fieldWidth = this->fieldSize * field.count;
 }
 
 template<typename T, typename TT, typename U, typename C, template<typename> class V>
 U * GenericCloudIteratorBase<T, TT, U, C, V>::rawData() const
 {
   // The current element's address is exactly the raw byte position the base
-  // iterator tracks internally (data_ is kept in sync with its private
-  // data_char_), so we avoid reaching into that private member.
+  // iterator tracks internally (data_ is kept in sync with its private raw-data
+  // counterpart data_char_).
   return reinterpret_cast<U *>(&this->operator*());
 }
 
 template<typename T>
 void GenericCloudIterator<T>::copyData(const GenericCloudConstIterator<T> & otherIter) const
 {
-  memcpy(this->rawData(), otherIter.rawData(), this->fieldSize);
+  memcpy(this->rawData(), otherIter.rawData(), this->fieldWidth);
 }
 
 template<typename T>
 void GenericCloudIterator<T>::copyData(const GenericCloudIterator<T> & otherIter) const
 {
-  memcpy(this->rawData(), otherIter.rawData(), this->fieldSize);
+  memcpy(this->rawData(), otherIter.rawData(), this->fieldWidth);
 }
 
 // explicitly instantiate

@@ -76,14 +76,22 @@ public:
   inline size_t getFieldSize() const {return this->fieldSize;}
 
   /**
+   * \brief Get the byte size of the field which this iterator iterates (including count).
+   * \return Size in bytes.
+   */
+  inline size_t getFieldWidth() const {return this->fieldWidth;}
+
+  /**
    * \brief Return a pointer to the raw data of this field. Only `getFieldSize()` bytes after this pointer are valid.
    * \return The pointer.
    */
   U * rawData() const;
 
 protected:
-  //! \brief The byte size of the field which this iterator iterates.
+  //! \brief The byte size of the field which this iterator iterates (single element).
   size_t fieldSize = 0;
+  //! \brief The byte size of the field which this iterator iterates (including count).
+  size_t fieldWidth = 0;
 };
 
 /**
